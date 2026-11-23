@@ -154,6 +154,16 @@ the reason is given. Use another Telegram app for these tasks when you need them
 - Telegram's themes, chat wallpapers and chat themes are not offered. The
   Appearance settings choose light or dark and the size of message text.
 
+## The Flatpak
+
+The Flatpak has everything the release archive has, with these exceptions
+(see [How the Flatpak differs](installation.md#how-the-flatpak-differs)):
+
+- Music and video play through GStreamer; the libmpv player is not
+  included.
+- It keeps its own accounts and settings, separate from a copy installed
+  from the release archive.
+
 ## Known problems
 
 - In split view, `Escape` pressed in the main window may act on the separate

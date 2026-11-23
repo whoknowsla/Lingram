@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Launch the deterministic Lingram fixture and assert its AT-SPI tree."""
+"""Launch the deterministic Lingram fixture and assert its AT-SPI tree.
+
+    check_atspi.py /path/to/lingram
+    check_atspi.py --flatpak dev.lingram.Lingram
+
+The second form runs the installed Flatpak instead of a binary, so the
+release can check the tree Orca sees through Flatpak's accessibility bus.
+"""
 
 from __future__ import annotations
 
@@ -506,28 +513,56 @@ def assert_tree(root) -> None:
     print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: check_atspi.py /path/to/lingram", file=sys.stderr)
-        return 2
-    binary = Path(sys.argv[1]).resolve()
-    if not binary.is_file():
-        raise FileNotFoundError(binary)
+def fixture_command(arguments: list[str], settings: dict[str, str]) -> list[str] | None:
+    """The command that starts the fixture, or None for a usage error.
 
-    wait_for_display()
+    A binary inherits `settings` through the environment. `flatpak run`
+    passes on only what it is told with `--env`, so there they are spelled
+    out.
+    """
+    if len(arguments) == 1 and not arguments[0].startswith("-"):
+        binary = Path(arguments[0]).resolve()
+        if not binary.is_file():
+            raise FileNotFoundError(binary)
+        return [str(binary)]
+    if len(arguments) == 2 and arguments[0] == "--flatpak" and arguments[1]:
+        return [
+            "flatpak",
+            "run",
+            *(f"--env={name}={value}" for name, value in sorted(settings.items())),
+            arguments[1],
+        ]
+    return None
+
+
+def main() -> int:
     env = os.environ.copy()
-    env["GTK_A11Y"] = "atspi"
-    env["LINGRAM_ATSPI_FIXTURE"] = "1"
     # Blank counts as unset: the fixture would take an empty value as no
     # choice and follow the system locale.
     language = env.get("LINGRAM_LANGUAGE", "").strip() or "en"
-    env["LINGRAM_LANGUAGE"] = language
+    settings = {
+        "GTK_A11Y": "atspi",
+        "LINGRAM_ATSPI_FIXTURE": "1",
+        "LINGRAM_LANGUAGE": language,
+    }
+    command = fixture_command(sys.argv[1:], settings)
+    if command is None:
+        print(
+            "usage: check_atspi.py /path/to/lingram\n"
+            "       check_atspi.py --flatpak APP_ID",
+            file=sys.stderr,
+        )
+        return 2
+    flatpak_app = sys.argv[2] if command[0] == "flatpak" else None
+
+    wait_for_display()
+    env.update(settings)
     # A file, not a pipe: nothing reads a pipe until the fixture exits, and a
     # fixture that logs more than the pipe holds would block in the write,
     # main loop and AT-SPI replies with it, while the walk waited on it.
     with tempfile.TemporaryFile(mode="w+") as log:
         fixture = subprocess.Popen(
-            [str(binary)],
+            command,
             stdout=subprocess.DEVNULL,
             stderr=log,
             env=env,
@@ -550,6 +585,16 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 fixture.kill()
                 fixture.wait()
+            # `flatpak run` is a launcher: the application lives in its own
+            # sandbox, and is stopped there too, so that the next language's
+            # run starts a fresh instance instead of activating this one.
+            if flatpak_app is not None:
+                subprocess.run(
+                    ["flatpak", "kill", flatpak_app],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             # The terminate above is what ends a fixture, so its own status
             # says little; a failed check is what makes its log worth reading.
             if not passed or fixture.returncode not in (0, -15):

@@ -14,8 +14,10 @@ through Telegram's own client library, [TDLib](https://core.telegram.org/tdlib).
 
 Lingram has stable releases, numbered with
 [Semantic Versioning](https://semver.org/). Each one is published on the
-project's GitHub Releases page as an archive for x86_64 Linux, and what
-changed in each version is in [CHANGELOG.md](CHANGELOG.md). Development
+project's GitHub Releases page for x86_64 Linux in two forms: a Flatpak,
+which brings everything it needs with it, and an archive that uses the
+libraries installed on your system. What changed in each version is in
+[CHANGELOG.md](CHANGELOG.md). Development
 continues on `main`. What Lingram does not do yet is listed on the User
 Guide's [Limitations](docs/user-guide/limitations.md) page.
 
@@ -67,6 +69,9 @@ Lingram and Orca work together, and
 and how to change it.
 
 ## Requirements
+
+The Flatpak needs only Linux on x86_64 and Flatpak; everything else is
+inside it. The release archive, and a copy you build yourself, need:
 
 - Linux. Release archives are built for x86_64; calls need x86_64 as well,
   unless you build the call library for your processor yourself.

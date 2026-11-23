@@ -1,15 +1,84 @@
 # Installation
 
-This page lists what your system needs to run Lingram, how a release archive
-is laid out and where to put it, and where a copy you build yourself finds its
+This page explains the two ways to install a released Lingram, what your
+system needs for each, and where a copy you build yourself finds its
 Telegram API credentials.
 
 Released versions are published on the
 [Releases page](https://github.com/whoknowsla/lingram/releases) of the
-project's GitHub repository, each with a note of what changed. Download the
-archive from the newest release, unless you want to build Lingram from source.
+project's GitHub repository, each with a note of what changed. Each release
+offers two downloads of the same program:
+
+- **The Flatpak**, `lingram-<version>-linux-x86_64.flatpak`. It brings
+  everything Lingram uses with it, calls and the web engine included, so you
+  install no libraries yourself, and it runs on any distribution that has
+  Flatpak. Start here unless you have a reason not to; see
+  [Installing the Flatpak](#installing-the-flatpak).
+- **The release archive**, `lingram-<version>-linux-x86_64.tar.gz`. It holds
+  only Lingram and Telegram's client library, and uses the libraries
+  installed on your system, which the next section lists. See
+  [Installing from a release archive](#installing-from-a-release-archive).
+
+## Installing the Flatpak
+
+### What you need
+
+- Linux on a 64-bit Intel or AMD processor (x86_64).
+- Flatpak. Many distributions have it already; on Debian and Ubuntu install
+  it with `sudo apt install flatpak`, on Arch Linux with
+  `sudo pacman -S flatpak`.
+- An internet connection the first time: Flatpak downloads the GNOME
+  runtime from Flathub, several hundred megabytes, once. Other Flatpak
+  applications built on it share the same copy.
+
+Nothing else: GTK, libadwaita, GStreamer, the web engine, the call library
+and `ffmpeg` for sharing your screen on X11 are all inside.
+
+### Steps
+
+1. Download `lingram-<version>-linux-x86_64.flatpak` from the newest release.
+2. Open a terminal in the directory that holds it, and install it for your
+   user:
+
+   ```sh
+   flatpak install --user lingram-<version>-linux-x86_64.flatpak
+   ```
+
+   Flatpak lists what it is about to install, including the GNOME runtime
+   the first time, and asks you to confirm with `y`.
+3. Start Lingram from your desktop's application menu, where it is called
+   **Lingram**, or from the terminal:
+
+   ```sh
+   flatpak run dev.lingram.Lingram
+   ```
+
+To update, download the newer release's Flatpak and install it the same
+way. To remove Lingram, run `flatpak uninstall --user dev.lingram.Lingram`;
+add `--delete-data` to remove your accounts and settings as well.
+
+### How the Flatpak differs
+
+The Flatpak runs Lingram in a sandbox, which keeps it away from your other
+files. You will notice that in a few places:
+
+- It keeps its own accounts, settings and downloads, in
+  `~/.var/app/dev.lingram.Lingram`. If you have used the release archive
+  before, sign in again in the Flatpak; the two do not share accounts.
+- Lingram can write only to your Downloads folder directly. A file you save
+  anywhere else goes through the save dialog, which gives Lingram
+  permission for that one file. Lingram still says where it was saved; on
+  a desktop too old to tell it the real folder, it says the file's name and
+  that it went to the folder you chose.
+- Music and video play through GStreamer, because the Flatpak does not
+  include libmpv.
+
+Orca works with the Flatpak exactly as with any other copy of Lingram.
 
 ## System requirements
+
+These are what the release archive, and a copy you build yourself, need.
+The Flatpak needs only Flatpak; see [What you need](#what-you-need).
 
 ### Operating system and processor
 
@@ -91,6 +160,9 @@ to its full path before starting Lingram.
   [Calls and video chats](calls.md).
 
 ## Installing from a release archive
+
+The archive needs the libraries in [System requirements](#system-requirements)
+installed on your system.
 
 ### What the archive contains
 

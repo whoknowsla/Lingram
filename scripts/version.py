@@ -18,7 +18,10 @@ checks that:
   records it for every member;
 * CHANGELOG.md starts with `## Unreleased`, its released sections are dated,
   unique and newest first, the newest is the version in Cargo.toml, and that
-  section says something.
+  section says something;
+* the AppStream metadata's newest release
+  (packaging/dev.lingram.Lingram.metainfo.xml), which software centres and
+  the Flatpak show, is that version on that section's date.
 
 With `--tag` the tag must be `v` followed by exactly the version: the release
 archive is named from the tag, while the binary reports the version in
@@ -29,8 +32,9 @@ version's changelog section is written to FILE as the release notes.
 
 raises the version for a release: it refuses a version that is not newer, or
 an empty `## Unreleased`; moves the Unreleased entries into a section dated
-today (or `--date`); sets the version in Cargo.toml; lets Cargo update
-Cargo.lock; and runs the check. It commits nothing.
+today (or `--date`); adds the release to the AppStream metadata; sets the
+version in Cargo.toml; lets Cargo update Cargo.lock; and runs the check. It
+commits nothing.
 
 Only the Python standard library is used. Exit status 1 lists every problem.
 """
@@ -42,12 +46,14 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "Cargo.toml"
 LOCKFILE = ROOT / "Cargo.lock"
 CHANGELOG = ROOT / "CHANGELOG.md"
+METAINFO = ROOT / "packaging" / "dev.lingram.Lingram.metainfo.xml"
 
 # semver.org's grammar, without build metadata: a tag cannot tell two builds
 # apart by it, and Cargo ignores it when comparing versions.
@@ -178,6 +184,8 @@ def check(tag=None, notes=None):
     if current and not has_entries(current[3]):
         problems.append(f"CHANGELOG.md: the {version} section lists no changes")
 
+    problems.extend(metainfo_problems(version, current[2] if current else None))
+
     if tag is not None and tag != f"v{version}":
         problems.append(f"tag {tag} does not match the version {version}; expected v{version}")
 
@@ -185,9 +193,33 @@ def check(tag=None, notes=None):
         Path(notes).write_text(current[3].strip("\n") + "\n", encoding="utf-8")
 
     if not problems:
-        print(f"Lingram {version}: Cargo.toml, Cargo.lock and CHANGELOG.md agree"
+        print(f"Lingram {version}: Cargo.toml, Cargo.lock, CHANGELOG.md and the metainfo agree"
               + (f", and so does the tag {tag}" if tag else ""))
     return report(problems)
+
+
+def metainfo_problems(version, date):
+    """What is wrong with the metainfo's releases for `version` of `date`."""
+    name = METAINFO.relative_to(ROOT)
+    try:
+        releases = ElementTree.parse(METAINFO).getroot().findall("./releases/release")
+    except (OSError, ElementTree.ParseError) as error:
+        return [f"{name}: cannot be read: {error}"]
+    if not releases:
+        return [f"{name}: lists no releases"]
+    newest = releases[0]
+    problems = []
+    if newest.get("version") != version:
+        problems.append(
+            f"{name}: the newest release is {newest.get('version')}, not {version}; "
+            "`scripts/version.py bump` adds it"
+        )
+    elif date is not None and newest.get("date") != date.isoformat():
+        problems.append(
+            f"{name}: {version} is dated {newest.get('date')}, but CHANGELOG.md "
+            f"dates it {date.isoformat()}"
+        )
+    return problems
 
 
 def bump(new, date):
@@ -204,8 +236,18 @@ def bump(new, date):
         problems.append(f"CHANGELOG.md: the first section must be `{UNRELEASED}`")
     elif not has_entries(found[0][1]):
         problems.append("CHANGELOG.md: nothing is listed under Unreleased, so there is nothing to release")
+    metainfo = METAINFO.read_text(encoding="utf-8")
+    releases = re.search(r"^(?P<indent>[ \t]*)<releases>\n(?P<inner>[ \t]*)<release ", metainfo, re.M)
+    if not releases:
+        problems.append(f"{METAINFO.relative_to(ROOT)}: no <releases> list with a <release> to add to")
     if problems:
         return report(problems)
+
+    # The metainfo first: it is the only file whose edit can still find
+    # nothing to do, and a refusal then leaves all three as they were.
+    entry = f'{releases["inner"]}<release version="{new}" date="{date.isoformat()}"/>\n'
+    at = releases.start("inner")
+    METAINFO.write_text(metainfo[:at] + entry + metainfo[at:], encoding="utf-8")
 
     start = text.index(UNRELEASED)
     after = start + len(UNRELEASED)

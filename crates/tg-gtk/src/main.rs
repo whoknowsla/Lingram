@@ -22,6 +22,7 @@ mod chat_search;
 mod chat_view;
 mod contact_form;
 mod contacts;
+mod document_portal;
 mod emoji;
 mod event_log;
 mod ffi;

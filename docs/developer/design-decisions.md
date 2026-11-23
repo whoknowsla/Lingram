@@ -17,7 +17,7 @@ The numbers on this page are stable identifiers. Code comments cite them as
 why `Escape` belongs to an open popover), so a number keeps its meaning for
 good:
 
-- A new invariant gets the next free number, after the highest one here (184).
+- A new invariant gets the next free number, after the highest one here (185).
 - A rule that no longer holds is not deleted: its heading stays, with a line
   starting "Retired:" that says why, and its number is never reused.
 - Two numbers, 63 and 64, each carry two rules. Both are kept under their
@@ -1038,6 +1038,10 @@ A mini app reaches the browser, a Telegram link and a modal question by several 
 ### 184. One version, raised only by a release, and every release has its changelog section
 
 The workspace version in `Cargo.toml` is Lingram's only version: every member inherits it (`version.workspace = true`), the binary reports it (`env!("CARGO_PKG_VERSION")` on the About page and as `application_version`), and the release tag is `v` followed by it. It follows Semantic Versioning, judged by what users rely on, their keys and speech above all (see `ci-and-releases.md`, Versioning). `main` always carries the newest released version; between releases, user-visible changes collect under `## Unreleased` in `CHANGELOG.md`, and `scripts/version.py bump` moves them into a dated section while raising the version and `Cargo.lock` together. `scripts/version.py check`, first in the checks workflow and in the release, refuses a version that is not SemVer, a member that does not inherit it, a stale `Cargo.lock`, a changelog that does not begin with Unreleased or whose released sections are out of order, undated or duplicated, and a newest section that is not the current version or lists nothing; given the tag, it refuses a tag that does not match. The release notes are that section, so a release can never be published without saying what changed.
+
+### 185. The Flatpak carries the release's own binary, in a sandbox that names saved files by their real path
+
+The Flatpak bundle is the release archive repackaged, never rebuilt: `scripts/build-flatpak.sh` installs the archive's `lingram` and `libtdjson` into `/app` with `flatpak-builder`'s stripping and debug splitting turned off, and refuses a bundle whose `lingram` is not byte for byte the archive's, so the credentials the release baked in, its `RUNPATH` check and its tests cover both downloads. NTgCalls is the pin `scripts/setup-ntgcalls.sh` names, compared by the script; `libntgcalls.so` in `/app/lib` is found by its bare name through the Flatpak's linker cache, ahead of the absolute fallbacks. GTK, libadwaita, GStreamer and WebKitGTK come from the GNOME runtime, whose branch is followed so that its security updates reach users without a release; a new branch is taken deliberately, once the AT-SPI check passes through it. The release runs that check against the installed bundle with `flatpak run`, so the tree is the one Orca reaches through Flatpak's accessibility bus. The sandbox grants only what a feature needs, each with its reason in the manifest and in `security.md`; in particular, no folder but Downloads. A file saved elsewhere reaches Lingram as a document-portal path (`/run/user/<uid>/doc/<id>/<name>`), which would be a meaningless place to read out: `tg_core::document_portal` recognises it and turns the portal's `GetHostPaths` answer into the real path, and when the portal cannot answer, Lingram says the file's name and that it went to the folder the user chose, never the sandbox's path. Inside the Flatpak there is no libmpv, so music and video play through GStreamer, while the runtime's `ffmpeg` (with `x11grab`) keeps screen sharing on X11; both follow from the existing checks, not from a Flatpak special case.
 
 ## Verified against a live TDLib
 

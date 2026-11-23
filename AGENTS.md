@@ -45,7 +45,9 @@ accessibility for visual polish, convenience or framework defaults.
   or any credential; never log request payloads or announcement text; keep
   secrets in `Zeroizing` buffers and send them with `send_secret`; create
   files with `tg_core::private_files`; wrap every `extern "C"` callback in
-  `ffi::guard`.
+  `ffi::guard`. A new Flatpak permission needs its reason in
+  `packaging/flatpak/dev.lingram.Lingram.yml` and in
+  `docs/developer/security.md` (invariant 185).
 
 ## Checks
 

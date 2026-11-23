@@ -1,0 +1,94 @@
+# Lingram as a Flatpak bundle, attached to each GitHub release beside the
+# release archive. scripts/build-flatpak.sh builds it from that archive: the
+# `lingram` binary and `libtdjson` in the Flatpak are the archive's own,
+# byte for byte, so the API credentials the release baked in, its RUNPATH
+# check and its tests cover both. Nothing is compiled here.
+#
+# The GNOME runtime supplies GTK, libadwaita, GStreamer and WebKitGTK, and
+# receives their security updates from Flathub without a Lingram release.
+# The branch is followed, not pinned to a commit: the updates it carries are
+# the point. A new runtime-version is taken deliberately, once the AT-SPI
+# check has passed against it (see docs/developer/ci-and-releases.md).
+
+id: dev.lingram.Lingram
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: lingram
+# The metainfo is installed as it is, and validated by build-flatpak.sh and
+# the checks workflow; it is not composed into a catalogue. The SDK's
+# composer reads the icon through glycin, which spawns its loader in a
+# nested sandbox that needs a user session bus and Flatpak's portal, and a
+# release runner has neither. Composing only enriches what a software
+# centre shows before installing; the bundle installs and runs the same.
+appstream-compose: false
+
+# Each permission is here for one feature, and nothing wider is granted:
+# see "Flatpak permissions" in docs/developer/security.md before adding one.
+finish-args:
+  # Telegram itself, through TDLib, and payment tokenisation.
+  - --share=network
+  # The display: Wayland where there is one, X11 otherwise. ipc is X11's
+  # shared memory.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Microphone and speaker: voice messages, sound cues and calls, through
+  # PulseAudio or PipeWire's PulseAudio service.
+  - --socket=pulseaudio
+  # The camera for video calls (NTgCalls opens V4L2 devices directly) and
+  # the GPU for rendering. Flatpak has no narrower grant for a camera.
+  - --device=all
+  # Lingram's own notifications, which it sends and withdraws on the
+  # notification server directly to keep them in step with Telegram.
+  - --talk-name=org.freedesktop.Notifications
+  # The database encryption keys. oo7 uses the Secret portal where the
+  # desktop offers one, and the Secret Service itself otherwise.
+  - --talk-name=org.freedesktop.secrets
+  # Saved files land in Downloads under their real path, which Lingram
+  # reads out. Anywhere else goes through the file chooser portal.
+  - --filesystem=xdg-download
+
+modules:
+  # The call media library, pinned like scripts/setup-ntgcalls.sh, which
+  # names the same version and checksum (build-flatpak.sh compares them).
+  - name: ntgcalls
+    buildsystem: simple
+    build-options:
+      no-debuginfo: true
+      strip: false
+    build-commands:
+      - install -Dm755 lib/libntgcalls.so /app/lib/libntgcalls.so
+      - install -Dm644 LICENSE /app/share/licenses/dev.lingram.Lingram/ntgcalls/LICENSE
+      - install -Dm644 THIRD_PARTY_NOTICES.md /app/share/licenses/dev.lingram.Lingram/ntgcalls/THIRD_PARTY_NOTICES.md
+    sources:
+      - type: archive
+        url: https://github.com/pytgcalls/ntgcalls/releases/download/v3.0.6/ntgcalls.linux-x86_64-shared_libs.zip
+        sha256: b98b24d883f629d3285bfa9d46e5728759e5c346b05c904de06b2ffc9f3602b8
+        strip-components: 0
+
+  - name: lingram
+    buildsystem: simple
+    # Installed as built: flatpak-builder would otherwise strip and split
+    # the binary, and it would no longer be the release archive's.
+    build-options:
+      no-debuginfo: true
+      strip: false
+    build-commands:
+      - install -Dm755 lingram /app/bin/lingram
+      - cp -P libtdjson.so* /app/lib/
+      - install -Dm644 dev.lingram.Lingram.desktop /app/share/applications/dev.lingram.Lingram.desktop
+      - install -Dm644 dev.lingram.Lingram.svg /app/share/icons/hicolor/scalable/apps/dev.lingram.Lingram.svg
+      - install -Dm644 dev.lingram.Lingram.metainfo.xml /app/share/metainfo/dev.lingram.Lingram.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/dev.lingram.Lingram/LICENSE
+      - install -Dm644 -t /app/share/doc/lingram README.md CHANGELOG.md
+    sources:
+      # The unpacked release archive, staged by scripts/build-flatpak.sh.
+      - type: dir
+        path: ../../target/flatpak/release
+      - type: file
+        path: ../dev.lingram.Lingram.desktop
+      - type: file
+        path: ../dev.lingram.Lingram.svg
+      - type: file
+        path: ../dev.lingram.Lingram.metainfo.xml

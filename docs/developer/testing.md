@@ -143,7 +143,9 @@ does, without a Telegram account and without network access.
   builds `lingram` and takes the executable's path from Cargo's own messages,
   so a stale binary elsewhere is never checked. It then runs the check under
   `xvfb-run -a dbus-run-session`, once with `LINGRAM_LANGUAGE=en` and once with
-  `tr`, each limited to 180 seconds, and says which language failed.
+  `tr`, each limited to 180 seconds, and says which language failed. With
+  `--flatpak APP_ID` it builds nothing and checks the installed Flatpak,
+  started with `flatpak run`, which the release does for its bundle.
 - **`scripts/check_atspi.py`** waits up to ten seconds for the X server to
   accept connections (on CI the first fixture once found Xvfb not yet
   listening), starts the binary with `GTK_A11Y=atspi` and

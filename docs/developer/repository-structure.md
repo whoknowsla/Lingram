@@ -31,7 +31,10 @@ The tracked files and directories at the root of the repository are:
 - `crates/`: the five workspace crates.
 - `docs/`: this documentation and the user guide, as two mdBook projects.
 - `scripts/`: the NTgCalls installer, the accessibility check, the
-  documentation check and the version tool.
+  documentation check, the version tool and the Flatpak build.
+- `packaging/`: the desktop entry, the application icon and the AppStream
+  metadata (`dev.lingram.Lingram.*`), and the Flatpak manifest in
+  `packaging/flatpak/`.
 - `CHANGELOG.md`: every user-visible change, newest first, under
   `## Unreleased` until a release gives it a dated section (see
   [versioning](ci-and-releases.md#versioning)).
@@ -188,6 +191,8 @@ Text, safety and platform:
   and sanitizing file names.
 - `launch.rs`: which files and URIs may be handed to the desktop, and which
   need a confirmation first.
+- `document_portal.rs`: recognising a document-portal path and turning the
+  portal's answer into the real path to read out.
 - `image.rs`: reading a picture's declared size before anything decodes it.
 - `appearance.rs`: which of Telegram's seven colours a chat or sender uses.
 - `localtime.rs`: calendar arithmetic in the process time zone; the only
@@ -285,6 +290,8 @@ Shared widget and accessibility infrastructure:
 - `keymap.rs`: turning a key press into a shortcut chord.
 - `timers.rs`: restartable debounce timers.
 - `notifications.rs`: desktop notifications rendered from the store.
+- `document_portal.rs`: asks the document portal for a saved file's real
+  path inside the Flatpak.
 - `style.rs` and `style.css`: the visual design, which is paint only.
 - `atspi_fixture.rs`: the deterministic accessibility fixture.
 - `process_globals.rs`: test-only serialisation of process-global resources
@@ -296,7 +303,10 @@ Shared widget and accessibility infrastructure:
   NTgCalls build (see
   [installing NTgCalls](getting-started.md#installing-ntgcalls-for-calls)).
 - `scripts/check-atspi.sh`: builds `lingram`, then runs the accessibility
-  check under Xvfb and a private D-Bus session, in English and in Turkish.
+  check under Xvfb and a private D-Bus session, in English and in Turkish;
+  with `--flatpak APP_ID` it checks an installed Flatpak instead.
+- `scripts/build-flatpak.sh`: builds the Flatpak bundle from a release
+  archive (see [the release workflow](ci-and-releases.md#job-flatpak)).
 - `scripts/check_atspi.py`: the check itself: it launches the fixture and
   asserts its AT-SPI tree (see [testing](testing.md#the-deterministic-at-spi-fixture)).
 - `scripts/check-docs.py`: the documentation's structure and links.

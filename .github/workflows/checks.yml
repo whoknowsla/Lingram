@@ -61,7 +61,8 @@ jobs:
             libgtk-4-dev libadwaita-1-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gperf cmake ninja-build zlib1g-dev libssl-dev
+            gperf cmake ninja-build zlib1g-dev libssl-dev \
+            desktop-file-utils appstream
 
       # The same key as the accessibility workflow, which is the only one
       # that saves it. This job only restores: on a miss it builds TDLib for
@@ -93,6 +94,14 @@ jobs:
           rustup toolchain install stable --profile minimal \
             --component rustfmt,clippy --no-self-update
           rustup default stable
+
+      # What software centres and the Flatpak read: an entry the desktop
+      # rejects, or metadata a software centre cannot show, fails here
+      # rather than in the release.
+      - name: Desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate packaging/dev.lingram.Lingram.desktop
+          appstreamcli validate --no-net packaging/dev.lingram.Lingram.metainfo.xml
 
       - name: Format check
         run: cargo fmt --all --check

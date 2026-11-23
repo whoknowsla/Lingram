@@ -9,6 +9,9 @@
 #   build    runs the gates and the release build. Read-only token; the
 #            credentials exist only in the environment of the one step that
 #            bakes them in (see below for what runs there).
+#   flatpak  repackages build's archive as a Flatpak bundle (nothing is
+#            compiled; the binary is compared byte for byte) and runs the
+#            AT-SPI check through it. Read-only token, no secrets.
 #   publish  the only job with `contents: write`. It compiles nothing, runs
 #            no project code and sees no secret: it uploads what `build` made.
 #
@@ -254,16 +257,86 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  publish:
+  # The same release as a Flatpak, for people who would rather not install
+  # GTK, libadwaita, GStreamer and NTgCalls themselves. The bundle carries
+  # build's binary and libtdjson unchanged and takes the rest from the GNOME
+  # runtime (scripts/build-flatpak.sh, packaging/flatpak/). It is checked the
+  # way the accessibility workflow checks a debug build: the fixture's tree,
+  # in English and Turkish, as Orca reaches it through Flatpak's
+  # accessibility bus.
+  flatpak:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      bundle: ${{ steps.bundle.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Flatpak and the AT-SPI check's dependencies
+        timeout-minutes: 15
+        run: |
+          apt_opts='-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30'
+          sudo apt-get $apt_opts update
+          sudo apt-get $apt_opts install -y --no-install-recommends \
+            flatpak flatpak-builder desktop-file-utils appstream unzip \
+            librsvg2-common \
+            python3-gi gir1.2-atspi-2.0 at-spi2-core dbus-x11 xvfb
+
+      # Every Flatpak build and run goes through bubblewrap, which needs an
+      # unprivileged user namespace; Ubuntu 24.04 confines those with
+      # AppArmor unless this is off. The runner is discarded afterwards.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+
+      - name: Build the Flatpak
+        id: bundle
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          set -eu
+          scripts/build-flatpak.sh "$ARTIFACT"
+          bundle="$(basename "$ARTIFACT" .tar.gz).flatpak"
+          test -f "target/flatpak/$bundle"
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+
+      - name: AT-SPI check through the Flatpak
+        env:
+          BUNDLE: ${{ steps.bundle.outputs.bundle }}
+        run: |
+          set -eu
+          flatpak install --user --noninteractive --bundle "target/flatpak/$BUNDLE"
+          scripts/check-atspi.sh --flatpak dev.lingram.Lingram
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flatpak
+          path: target/flatpak/${{ steps.bundle.outputs.bundle }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [build, flatpak]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write # create the release and attach the tarball
+      contents: write # create the release and attach the tarball and the bundle
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak
 
       # The runner's own `gh`, not a third-party action: this is the one job
       # holding a write-scoped token, and it runs nothing it does not need.
@@ -274,6 +347,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ needs.build.outputs.artifact }}
+          BUNDLE: ${{ needs.flatpak.outputs.bundle }}
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
@@ -281,6 +355,6 @@ jobs:
             *-*) prerelease=--prerelease ;;
             *) prerelease= ;;
           esac
-          gh release create "$GITHUB_REF_NAME" "$ARTIFACT" \
+          gh release create "$GITHUB_REF_NAME" "$ARTIFACT" "$BUNDLE" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Lingram $version" --notes-file release-notes.md $prerelease

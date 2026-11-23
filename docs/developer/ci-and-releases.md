@@ -49,6 +49,11 @@ and runs the four gates the release runs:
 3. `cargo clippy --locked --workspace --all-targets -- -D warnings`
 4. `cargo test --locked --workspace`
 
+Between the first two it also validates what software centres and the
+Flatpak read, `desktop-file-validate packaging/dev.lingram.Lingram.desktop`
+and `appstreamcli validate --no-net packaging/dev.lingram.Lingram.metainfo.xml`,
+so a broken entry fails when it lands rather than in a release.
+
 A commit that breaks one is therefore caught when it lands on `main`, not
 when a release tag is pushed.
 
@@ -215,14 +220,64 @@ Needs `tdlib` and `audit`; runs with `contents: read` (120-minute limit).
 13. **Assemble artifact** (see below), and upload it with
     `release-notes.md` as the artifact `release`, kept for one day.
 
-### Job publish
+### Job flatpak
 
-Needs `build`; the only job with `contents: write` (15-minute limit). It
-downloads the `release` artifact and runs the runner's own `gh`, not a
-third-party action:
+Needs `build`; runs with `contents: read` and no secrets (60-minute limit).
+It turns the archive `build` made into a Flatpak bundle, for people who
+would rather not install GTK, libadwaita, GStreamer and NTgCalls themselves
+(invariant 185).
+
+1. Check out the repository and install `flatpak`, `flatpak-builder`,
+   `desktop-file-utils`, `appstream`, `unzip` (with which `flatpak-builder`
+   unpacks the NTgCalls archive), `librsvg2-common` (gdk-pixbuf's SVG
+   loader, with which `flatpak` validates the exported icon) and the AT-SPI
+   check's packages.
+2. **Allow user namespaces**: bubblewrap, which every Flatpak build and run
+   goes through, needs one, and Ubuntu 24.04 confines them with AppArmor.
+3. Download the `release` artifact.
+4. **Build the Flatpak**: `scripts/build-flatpak.sh` with the archive. It
+   runs the version check against the archive's name, validates the
+   desktop entry and the metainfo, requires the manifest to pin the NTgCalls
+   version and checksum `scripts/setup-ntgcalls.sh` pins, adds Flathub from
+   a `.flatpakrepo` pinned by SHA-256 (it carries the key every runtime
+   download is verified with), builds `packaging/flatpak/dev.lingram.Lingram.yml`
+   with `flatpak-builder`, which compiles nothing, and refuses a bundle whose
+   `lingram` differs byte for byte from the archive's. The bundle is
+   `lingram-<version>-linux-x86_64.flatpak`, on the branch `stable`, with
+   Flathub named as the place its runtime comes from. The manifest turns
+   AppStream composition off (`appstream-compose: false`): the SDK's
+   composer reads the icon through glycin, whose loader needs a nested
+   sandbox, a user session bus and Flatpak's portal, which a runner lacks.
+   The metainfo is installed and validated as it is.
+5. **AT-SPI check through the Flatpak**: installs the bundle for the user
+   and runs `scripts/check-atspi.sh --flatpak dev.lingram.Lingram`, the
+   accessibility workflow's check in English and Turkish, with the fixture
+   started by `flatpak run`, so the tree is the one Orca reaches through
+   Flatpak's accessibility bus.
+6. Upload the bundle as the artifact `flatpak`, kept for one day.
+
+The manifest follows the GNOME runtime's branch (`runtime-version`) rather
+than a commit: the runtime's security updates reach users from Flathub
+without a Lingram release, which is the point of using it. A new branch is
+taken deliberately, by changing `runtime-version`, once the Flatpak's
+AT-SPI check passes on it.
+
+To build the bundle locally from a release archive:
 
 ```sh
-gh release create "$GITHUB_REF_NAME" "$ARTIFACT" \
+scripts/build-flatpak.sh lingram-<version>-linux-x86_64.tar.gz
+flatpak install --user target/flatpak/lingram-<version>-linux-x86_64.flatpak
+scripts/check-atspi.sh --flatpak dev.lingram.Lingram
+```
+
+### Job publish
+
+Needs `build` and `flatpak`; the only job with `contents: write` (15-minute
+limit). It downloads the `release` and `flatpak` artifacts and runs the
+runner's own `gh`, not a third-party action:
+
+```sh
+gh release create "$GITHUB_REF_NAME" "$ARTIFACT" "$BUNDLE" \
   --repo "$GITHUB_REPOSITORY" --verify-tag \
   --title "Lingram $version" --notes-file release-notes.md $prerelease
 ```
@@ -324,7 +379,10 @@ workflow and of the release, holds the pieces together:
 - every member inherits it, and `Cargo.lock` records it for every member;
 - `CHANGELOG.md` starts with `## Unreleased`, its released sections are
   dated, unique and newest first, the newest one is the version in
-  `Cargo.toml`, and it lists something.
+  `Cargo.toml`, and it lists something;
+- the newest `<release>` in `packaging/dev.lingram.Lingram.metainfo.xml`,
+  which software centres and the Flatpak show, is that version on that
+  section's date.
 
 ## Cutting a release
 
@@ -339,10 +397,11 @@ workflow and of the release, holds the pieces together:
    ```
 
    This refuses a version that is not newer and an empty `## Unreleased`.
-   It moves the Unreleased entries into a `## 1.1.0 - <today>` section, sets
-   `version` in `Cargo.toml`, lets Cargo update `Cargo.lock` (offline; no
-   dependency changes), and runs the check. Read the new section, then
-   commit the three files as `chore(release): 1.1.0`.
+   It moves the Unreleased entries into a `## 1.1.0 - <today>` section, adds
+   the release to the metainfo, sets `version` in `Cargo.toml`, lets Cargo
+   update `Cargo.lock` (offline; no dependency changes), and runs the check.
+   Read the new section, then commit the four files as
+   `chore(release): 1.1.0`.
 3. Run the gates locally: `cargo fmt --all --check`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
    `cargo test --workspace` and `scripts/check-atspi.sh`, plus a manual pass

@@ -379,6 +379,33 @@ View article Lingram rendered itself.
   checks that the binary's RUNPATH is exactly `$ORIGIN` and that the shipped
   `libtdjson` carries no search path beyond it.
 
+## Flatpak permissions
+
+The Flatpak bundle (`packaging/flatpak/dev.lingram.Lingram.yml`) runs Lingram
+in Flatpak's sandbox. TDLib, GStreamer, WebKit and NTgCalls all parse what
+strangers send, and the sandbox keeps a flaw in one of them away from the
+rest of the user's files. Each permission is there for one feature, with its
+reason beside it in the manifest:
+
+- `--share=network`: Telegram, through TDLib, and payment tokenisation.
+- `--socket=wayland`, `--socket=fallback-x11`, `--share=ipc`: the display.
+- `--socket=pulseaudio`: voice messages, sound cues and calls.
+- `--device=all`: the camera for video calls, which NTgCalls opens as a V4L2
+  device; Flatpak has no narrower grant for a camera.
+- `--talk-name=org.freedesktop.Notifications`: Lingram sends and withdraws
+  its own notifications to keep them in step with Telegram.
+- `--talk-name=org.freedesktop.secrets`: the database keys. oo7 uses the
+  Secret portal where the desktop has one, the Secret Service otherwise.
+- `--filesystem=xdg-download`: the Downloads folder, so a file saved there
+  is read out under its real path.
+
+Not granted: the home directory or any other folder, the host's
+filesystem, or any other bus name. A file saved anywhere but Downloads goes
+through the file chooser portal and reaches Lingram as a document-portal
+path, which Lingram resolves to the real one before reading it out, and
+never reads out as it is (invariant 185). A new permission is added only
+with its reason, in the manifest and here.
+
 ## CI and the supply chain
 
 - **Actions pinned to commit SHAs.** Every action in the workflows is pinned
@@ -405,6 +432,11 @@ View article Lingram rendered itself.
   including every build script and procedural macro in `Cargo.lock`.
 - **Checkouts drop their credentials** (`persist-credentials: false`), and
   every cargo command resolves with `--locked`.
+- **The Flatpak repackages, it does not rebuild.** The bundle carries the
+  release archive's `lingram`, compared byte for byte, so every check the
+  release ran covers it. NTgCalls is pinned by checksum, and Flathub's
+  `.flatpakrepo`, which carries the key every runtime download is verified
+  with, is pinned by SHA-256 in `scripts/build-flatpak.sh`.
 
 The workflows are described in detail in
 [CI and releases](ci-and-releases.md).

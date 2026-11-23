@@ -874,11 +874,28 @@ pub(crate) fn save(
             // The whole path, not the basename. A sighted user reads the
             // folder off the dialog they just confirmed; here the
             // announcement is the only account of where the file went, and
-            // the proposed name came from the sender.
-            Ok(_) => announcer.announce(
-                Class::Info,
-                &t!("media-saved-as", path = destination.display().to_string()),
-            ),
+            // the proposed name came from the sender. Inside a Flatpak the
+            // dialog may answer with the document portal's own path, which
+            // is resolved to the user's (invariant 185); when the portal
+            // cannot say, the name is read with the folder left as chosen,
+            // never the sandbox's path.
+            Ok(_) => match crate::document_portal::spoken_path(&destination).await {
+                Some(path) => announcer.announce(
+                    Class::Info,
+                    &t!("media-saved-as", path = path.display().to_string()),
+                ),
+                None => announcer.announce(
+                    Class::Info,
+                    &t!(
+                        "media-saved-in-chosen-folder",
+                        name = destination
+                            .file_name()
+                            .unwrap_or(destination.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
+                    ),
+                ),
+            },
             Err(e) => {
                 tracing::warn!(error = %e, "saving media failed");
                 announcer.announce(

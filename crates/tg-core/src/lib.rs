@@ -18,6 +18,7 @@ pub mod composer;
 pub mod config;
 pub mod contacts;
 mod diff;
+pub mod document_portal;
 pub mod events;
 pub mod group_call;
 pub mod history;

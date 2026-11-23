@@ -1,15 +1,29 @@
 #!/bin/sh
+# Checks the accessibility tree of the deterministic fixture, in English and
+# in Turkish:
+#
+#   scripts/check-atspi.sh                       # a fresh debug build
+#   scripts/check-atspi.sh --flatpak APP_ID      # an installed Flatpak
 set -eu
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
 
+case "$#:${1:-}" in
+    0:) launcher=cargo ;;
+    2:--flatpak) launcher=flatpak ;;
+    *)
+        echo "usage: scripts/check-atspi.sh [--flatpak APP_ID]" >&2
+        exit 2
+        ;;
+esac
+
 # Before the build, which can take minutes, rather than after it: the tools,
 # and the Python bindings the check imports, with the same interpreter and
 # flags the check runs under.
-for tool in cargo xvfb-run dbus-run-session python3 timeout; do
+for tool in "$launcher" xvfb-run dbus-run-session python3 timeout; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "check-atspi: '$tool' not found; the check needs Cargo, Xvfb (xvfb-run), D-Bus (dbus-run-session), coreutils (timeout) and Python 3 with GI and AT-SPI" >&2
+        echo "check-atspi: '$tool' not found; the check needs $launcher, Xvfb (xvfb-run), D-Bus (dbus-run-session), coreutils (timeout) and Python 3 with GI and AT-SPI" >&2
         exit 2
     fi
 done
@@ -23,8 +37,9 @@ fi
 # elsewhere must not be checked in place of the one just built. Diagnostics
 # still reach the terminal; only Cargo's JSON messages are captured, and a
 # failed build stops the script here with Cargo's own error.
-messages=$(cargo build -p tg-gtk --bin lingram --message-format=json-render-diagnostics)
-binary=$(printf '%s\n' "$messages" | python3 -I -c 'import json, sys
+if [ "$launcher" = cargo ]; then
+    messages=$(cargo build -p tg-gtk --bin lingram --message-format=json-render-diagnostics)
+    binary=$(printf '%s\n' "$messages" | python3 -I -c 'import json, sys
 found = {
     message["executable"]
     for message in map(json.loads, sys.stdin)
@@ -35,6 +50,8 @@ found = {
 if len(found) != 1:
     sys.exit(f"check-atspi: expected one lingram executable from cargo, got {sorted(found)}")
 print(found.pop())')
+    set -- "$binary"
+fi
 
 # English first (every name asserted), then Turkish (the same tree, nothing
 # a real builder names left in English). Each run names its language: one
@@ -46,7 +63,7 @@ exec xvfb-run -a dbus-run-session -- sh -c '
     status=0
     for language in en tr; do
         code=0
-        LINGRAM_LANGUAGE="$language" timeout -k 10 180 python3 scripts/check_atspi.py "$1" || code=$?
+        LINGRAM_LANGUAGE="$language" timeout -k 10 180 python3 scripts/check_atspi.py "$@" || code=$?
         case "$code" in
             0) ;;
             124) echo "check-atspi: the $language check did not finish within 180 seconds" >&2; status=1 ;;
@@ -54,4 +71,4 @@ exec xvfb-run -a dbus-run-session -- sh -c '
         esac
     done
     exit "$status"
-' check-atspi "$binary"
+' check-atspi "$@"

@@ -100,6 +100,9 @@ media-save-choose = Nereye kaydedileceğini seçin
 media-location-not-writable = O konuma yazılamıyor
 # $path kaydedilen dosyanın tam yoludur.
 media-saved-as = Kaydedildi: { $path }
+# Korumalı alan klasörün gerçek yolunu öğrenemediğinde bunun yerine söylenir;
+# $name kaydedilen dosyanın adıdır.
+media-saved-in-chosen-folder = Seçtiğiniz klasöre { $name } adıyla kaydedildi
 # $error sistemin hataya dair kendi açıklamasıdır.
 media-save-failed = Dosya kaydedilemedi: { $error }
 
