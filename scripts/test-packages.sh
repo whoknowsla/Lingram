@@ -157,7 +157,105 @@ check_rpm() {
         echo 'removed cleanly'"
 }
 
+# The install script, as a user of each distribution family runs it: with
+# the release's checksums beside the archive, on an image without GTK, so the
+# libraries are installed for real through the distribution's package
+# manager. The download itself is not exercised here (--archive): the
+# release is not published yet when this runs.
+# shellcheck disable=SC2016 # expanded in the container
+install_script_setup='
+    mkdir -p /tmp/release /tmp/archive /tmp/bad
+    cp "/dist/$NAME.tar.gz" /tmp/release/
+    (cd /tmp/release && sha256sum "$NAME.tar.gz" >SHA256SUMS)
+    tar -xzf "/dist/$NAME.tar.gz" -C /tmp/archive
+    cp "/dist/$NAME.tar.gz" /tmp/bad/
+    printf "%064d  %s\n" 0 "$NAME.tar.gz" >/tmp/bad/SHA256SUMS
+    chmod -R a+rX /tmp/release /tmp/archive /tmp/bad
+'
+# Run as the user the install is for, with PREFIX where it went.
+# shellcheck disable=SC2016 # expanded in the container
+install_script_checks='
+    installer="sh /dist/install.sh --archive /tmp/release/$NAME.tar.gz"
+    cd /
+    test "$("$PREFIX/bin/lingram" --version)" = "Lingram $VERSION"
+    cmp "/tmp/archive/$NAME/lingram" "$PREFIX/lib/lingram/lingram"
+    grep -qx "Exec=$PREFIX/bin/lingram" "$PREFIX/share/applications/dev.lingram.Lingram.desktop"
+    test -f "$PREFIX/share/icons/hicolor/scalable/apps/dev.lingram.Lingram.svg"
+    test -f "$PREFIX/share/metainfo/dev.lingram.Lingram.metainfo.xml"
+
+    # Run again with no terminal and without --yes: nothing to ask, nothing
+    # to do, and a half-written copy an interrupted run left is cleared.
+    mkdir -p "$PREFIX/lib/lingram.new/left-over"
+    $installer </dev/null >/tmp/again.txt 2>&1
+    grep -q "already installed" /tmp/again.txt
+    ! test -e "$PREFIX/lib/lingram.new"
+
+    # A download that does not match its checksum is never installed.
+    if sh /dist/install.sh --archive "/tmp/bad/$NAME.tar.gz" --yes >/tmp/bad.txt 2>&1; then
+        cat /tmp/bad.txt; echo "a mismatched checksum was installed"; exit 1
+    fi
+    grep -q "checksum" /tmp/bad.txt
+
+    # Removing it leaves the accounts and settings alone.
+    mkdir -p "$HOME/.local/share/lingram"
+    : >"$HOME/.local/share/lingram/keep"
+    sh /dist/install.sh --uninstall --prefix "$PREFIX" </dev/null
+    ! test -e "$PREFIX/lib/lingram"
+    ! test -e "$PREFIX/bin/lingram"
+    ! test -e "$PREFIX/share/applications/dev.lingram.Lingram.desktop"
+    test -f "$HOME/.local/share/lingram/keep"
+
+    # A prefix with a space in it.
+    $installer --prefix "/tmp/with space" --no-deps </dev/null
+    test "$("/tmp/with space/bin/lingram" --version)" = "Lingram $VERSION"
+    grep -qx "Exec=\"/tmp/with space/bin/lingram\"" "/tmp/with space/share/applications/dev.lingram.Lingram.desktop"
+    echo "the install script installs, updates, refuses a bad checksum and uninstalls"
+'
+
+check_install_script() {
+    [ -f "$dist/install.sh" ] || fail "no install script $dist/install.sh"
+
+    # Ubuntu, as an ordinary user who may use sudo: the libraries come from
+    # apt through sudo, Lingram goes to ~/.local.
+    # shellcheck disable=SC2016
+    in_container ubuntu:24.04 "the install script" "
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends sudo >/dev/null
+        useradd -m tester
+        echo 'tester ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/tester
+        $install_script_setup
+        cat >/tmp/as-user.sh <<'END'
+set -eu
+NAME=\$1 VERSION=\$2 PREFIX=\$HOME/.local
+sh /dist/install.sh --archive /tmp/release/\$NAME.tar.gz --yes
+$install_script_checks
+END
+        su tester -s /bin/sh -c \"sh /tmp/as-user.sh \$NAME \$VERSION\""
+
+    # Fedora and Arch Linux as root: Lingram goes to /usr/local. Without a
+    # terminal to ask and without --yes, missing libraries stop the install
+    # with the command that installs them, rather than a sudo nobody agreed
+    # to.
+    for image in fedora:44 archlinux:latest; do
+        [ "$image" != archlinux:latest ] || [ "$arch" = x86_64 ] || continue
+        # shellcheck disable=SC2016
+        in_container "$image" "the install script" "
+            if command -v pacman >/dev/null; then pacman -Syu --noconfirm --quiet diffutils >/dev/null; fi
+            if command -v dnf >/dev/null; then dnf install -y -q diffutils >/dev/null; fi
+            $install_script_setup
+            PREFIX=/usr/local
+            if sh /dist/install.sh --archive /tmp/release/\$NAME.tar.gz </dev/null >/tmp/first.txt 2>&1; then
+                cat /tmp/first.txt; echo 'installed without its libraries'; exit 1
+            fi
+            grep -q 'no terminal' /tmp/first.txt
+            sh /dist/install.sh --archive /tmp/release/\$NAME.tar.gz --yes
+            $install_script_checks"
+    done
+}
+
 check_archive
 check_deb
 check_rpm
+check_install_script
 printf '\ntest-packages: every check passed for %s\n' "$name"
