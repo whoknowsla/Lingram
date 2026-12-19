@@ -195,9 +195,24 @@ descriptions only.
 - **`.github/workflows/checks.yml`**, on pushes to `main` and on pull
   requests, runs `cargo fmt --all --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings` and
-  `cargo test --locked --workspace`.
+  `cargo test --locked --workspace`, and, in its `scripts` job, ShellCheck
+  over every shell script and the release tools' tests
+  (`python3 -I -m unittest discover -s scripts -p 'test_*.py'`).
 - **`.github/workflows/release.yml`** runs the same three gates again before
-  every release build.
+  every release build, the tests on both processors, and then tests what it
+  made: `scripts/test-packages.sh` installs and starts the archive, the deb,
+  the rpm and the install script in distribution containers, the Flatpak's
+  AT-SPI check runs through `flatpak run`, and
+  `scripts/test-flatpak-site.sh` installs from the signed repository.
+
+The release's package tests need Docker and run locally too, given a
+directory holding the archive, the packages and `install.sh`:
+
+```sh
+scripts/build-packages.sh dist/lingram-<version>-linux-x86_64.tar.gz dist
+cp packaging/install.sh dist/
+scripts/test-packages.sh dist x86_64
+```
 
 Pushing a branch other than `main` runs neither workflow, so run the gates
 yourself before pushing. The other ignored tests are never run in CI; run

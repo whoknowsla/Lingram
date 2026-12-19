@@ -17,7 +17,8 @@
 #
 # The whole script is one function called on its last line, so a download
 # cut short runs nothing, and no command it starts can read the rest of the
-# script from standard input. See docs/user-guide/installation.md.
+# script from standard input. See docs/user-guide/installation.md, and
+# invariant 188 in docs/developer/design-decisions.md.
 set -eu
 
 main() {

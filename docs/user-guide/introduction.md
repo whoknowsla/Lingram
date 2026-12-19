@@ -34,8 +34,8 @@ what to expect: a release that only changes its last part, such as 1.0.1
 after 1.0.0, fixes problems and changes nothing you rely on; one that changes
 the middle part, such as 1.1.0, adds features; and one that changes the first
 part, such as 2.0.0, changes or removes something you may be used to, such as
-a default key. Each release's notes, and the `CHANGELOG.md` file in its
-archive, say what changed. To install a release, or to build Lingram from
+a default key. Each release's notes, and the `CHANGELOG.md` file that comes
+with it, say what changed. To install a release, or to build Lingram from
 source, see [Installation](installation.md).
 
 What Lingram cannot do yet is listed in [Limitations](limitations.md).
@@ -44,9 +44,10 @@ What Lingram cannot do yet is listed in [Limitations](limitations.md).
 
 The pages follow the order in which you are likely to need them.
 
-- [Installation](installation.md): what your system needs, how a release
-  archive is laid out and where to put it, and where a copy you build yourself
-  looks for its Telegram API credentials.
+- [Installation](installation.md): installing with one command, as a
+  Flatpak, a deb or rpm package or a release archive, what your system
+  needs, updating and removing, and where a copy you build yourself looks
+  for its Telegram API credentials.
 - [First launch and signing in](getting-started.md): signing in with your
   phone number or a QR code, the login code, email and two-step verification
   steps, what the messages about your password store mean, and where Lingram

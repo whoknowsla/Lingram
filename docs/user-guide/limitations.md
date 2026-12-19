@@ -134,9 +134,10 @@ the reason is given. Use another Telegram app for these tasks when you need them
   start or follow one that was scheduled elsewhere.
 - Screen sharing in video chats needs an X11 session and ffmpeg; it is not
   available under Wayland.
-- The call library is installed separately, and the provided setup script
-  installs a build for Linux on x86_64 computers only. After installing it,
-  Lingram has to be restarted. Only version 3 of the call library works.
+- Only version 3 of the call library works. Every release includes it; a
+  copy you build yourself gets it from the provided setup script, for x86_64
+  and aarch64 computers, and on any other processor only if you build the
+  library yourself.
 - If the call library stops responding when a call ends, Lingram cannot stop
   it: it is left running in the background until you quit Lingram, and
   Lingram says so.
@@ -156,13 +157,22 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 ## The Flatpak
 
-The Flatpak has everything the release archive has, with these exceptions
+The Flatpak has everything the other forms of a release have, with these exceptions
 (see [How the Flatpak differs](installation.md#how-the-flatpak-differs)):
 
 - Music and video play through GStreamer; the libmpv player is not
   included.
 - It keeps its own accounts and settings, separate from a copy installed
-  from the release archive.
+  any other way.
+
+## Installing
+
+- The deb and rpm packages do not update by themselves, and are not
+  signed with a key of their own; the install script and the Flatpak
+  update, and the release's checksums cover the packages.
+- Releases need the GNU C library 2.39 or newer; on older distributions,
+  such as Debian 12, only the Flatpak runs.
+- Releases are built for x86_64 and aarch64 processors only.
 
 ## Known problems
 

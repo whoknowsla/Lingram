@@ -2,8 +2,9 @@
 
 This page describes the GitHub Actions workflows in `.github/workflows/`, the
 Dependabot configuration, the dependency audit and its ignore policy, the
-release pipeline step by step, versioning and the changelog, and how to cut
-a release.
+release pipeline step by step and every form a release takes, versioning and
+the changelog, how to cut a release, and the one-time setup a repository
+needs before its first release.
 
 ## Rules every workflow follows
 
@@ -15,8 +16,9 @@ a release.
 - Workflow permissions start at `contents: read` (checks, accessibility,
   documentation and audit) or at nothing (release), and a job is given only
   what it needs.
-- Every job runs on `ubuntu-24.04`, whose GTK and libadwaita are exactly the
-  versions Lingram requires (`crates/tg-gtk/Cargo.toml`), and has a
+- Every job runs on `ubuntu-24.04`, or for aarch64 in the release on
+  `ubuntu-24.04-arm`, whose GTK and libadwaita are exactly the versions
+  Lingram requires (`crates/tg-gtk/Cargo.toml`), and has a
   `timeout-minutes` so a hung step fails instead of running for GitHub's six
   hours.
 - Every step that installs system packages has a limit of its own, 15
@@ -56,6 +58,11 @@ so a broken entry fails when it lands rather than in a release.
 
 A commit that breaks one is therefore caught when it lands on `main`, not
 when a release tag is pushed.
+
+A second job, `scripts` (10-minute limit), runs ShellCheck 0.12.0, from its
+container image pinned by digest, over `scripts/*.sh` and
+`packaging/install.sh`, and the release tools' tests,
+`python3 -I -m unittest discover -s scripts -p 'test_*.py'`.
 
 ## Accessibility workflow
 
@@ -154,14 +161,78 @@ zbus 6. No code changed for them.
 
 ## Release workflow
 
-`.github/workflows/release.yml` runs when a tag matching `v*` is pushed. One
-run per tag at a time: a re-run or a re-pushed tag waits and is never
-cancelled halfway. The top-level permissions are empty, and each job declares
-its own. The work is split so that no job holds more than it needs.
+`.github/workflows/release.yml` builds, tests and publishes every download
+of a version, for x86_64 and aarch64. It starts in three ways:
+
+- **A pushed tag** matching `v*`, which is what `scripts/release.sh X.Y.Z`
+  pushes together with its release commit. The run builds and publishes
+  that tag.
+- **Run workflow with publish on**, the button on the workflow's page or
+  `scripts/release.sh --remote X.Y.Z`, on `main` only, with the version to
+  release. The `bump` job raises `main` to it, commits, tags and pushes, and
+  the same run then builds and publishes the tag; a push made with the
+  workflow's own token starts no second run.
+- **Run workflow with publish off**, a dry run on any branch, or
+  `scripts/release.sh --dry-run [BRANCH]`. Everything is built, signed with
+  a throwaway key and tested, and nothing is published; the files stay as
+  the run's artifacts for seven days.
+
+One run per ref at a time: a re-run or a re-pushed tag waits and is never
+cancelled halfway. The top-level permissions are empty, and each job
+declares its own. The work is split so that no job holds more than it
+needs. While the repository is private, aarch64 is built only when the run
+asks for it (`arm64`), since GitHub's arm64 runners are free for public
+repositories only, and attestations and Pages, which need a public
+repository, are skipped with a notice.
+
+### The jobs
+
+| Job | Runs on | Permissions | Does |
+|---|---|---|---|
+| `prepare` | x86_64 | none | decides whether the run publishes, and the processors |
+| `bump` | x86_64 | `contents: write` | the button's publish only: the release commit and tag |
+| `source` | x86_64 | `contents: read` | the commit, the version, the release notes, whether it becomes the latest |
+| `tdlib` | each processor | none | TDLib from `TD_COMMIT` |
+| `audit` | x86_64 | `contents: read` | `audit.yml` over `Cargo.lock` |
+| `build` | each processor | `contents: read` | the gates, the release build, the archive |
+| `packages` | each processor | `contents: read` | the deb and the rpm, tested with the install script |
+| `flatpak` | each processor | `contents: read` | the Flatpak repository and the AT-SPI check through it |
+| `sign` | x86_64 | `contents: read` | the signed repository, bundles and Pages site, tested |
+| `publish` | x86_64 | `contents: write`, attestations | `SHA256SUMS`, attestations, the GitHub release |
+| `pages` | x86_64 | `pages: write` | the Flatpak repository on GitHub Pages |
+
+`bump` runs in every mode with nothing to do outside the button's publish,
+because a skipped job would skip every job after it; its steps carry the
+condition instead.
+
+### Job bump
+
+With the button's publish only. Checks out `main` with credentials (the one
+checkout that keeps them), installs Rust, downloads the locked crates and
+runs `scripts/release.sh --ci X.Y.Z` as `github-actions[bot]`: on `main`,
+clean and equal to `origin/main`, with no tag `vX.Y.Z` yet, it raises the
+version with `scripts/version.py bump` (or dates the version with
+`scripts/version.py date` when it is the current one, never tagged),
+commits `chore(release): X.Y.Z`, tags `vX.Y.Z` and pushes both with
+`git push --atomic`. It compiles nothing.
+
+### Job source
+
+Checks out the bump commit, or the commit that started the run, and before
+hours of building runs `python3 -I scripts/version.py check --tag vX.Y.Z
+--notes release-notes.md`. The tag must be `v` followed by exactly the
+workspace version: the downloads are named from the tag, while the binary
+reports the version, so a mismatch would publish one version under the
+other's name. The version's `CHANGELOG.md` section must exist and list
+something; it becomes the release notes. Then
+`scripts/release-latest.py VERSION TAGS…`, given every existing release
+tag, says whether this version becomes the latest: only one with no
+pre-release part and at least as new as every release.
 
 ### Job tdlib
 
-Runs with `contents: read` and no secrets (90-minute limit).
+Runs with no permissions and no secrets (90-minute limit), once per
+processor.
 
 1. Install TDLib's build dependencies.
 2. Build TDLib from `TD_COMMIT`, fetching only that commit. It is built every
@@ -171,8 +242,8 @@ Runs with `contents: read` and no secrets (90-minute limit).
    job that can write one, so a library stored there could end up in the
    release.
 3. Package `tdlib-install` as a tar archive (an artifact upload does not keep
-   symbolic links, and `libtdjson.so` is one) and upload it as the artifact
-   `tdlib`, kept for one day.
+   symbolic links, and `libtdjson.so` is one) and upload it as
+   `tdlib-<processor>`, kept for one day.
 
 ### Job audit
 
@@ -180,81 +251,196 @@ Calls `audit.yml` with `contents: read`. The build waits for it.
 
 ### Job build
 
-Needs `tdlib` and `audit`; runs with `contents: read` (120-minute limit).
+Needs `source`, `tdlib` and `audit`; runs with `contents: read` (150-minute
+limit), once per processor.
 
-1. Check out the repository.
-2. **Tag matches the version and the changelog**:
-   `python3 -I scripts/version.py check --tag "$GITHUB_REF_NAME"`, checked
-   before anything is installed or built. The tag must be `v` followed by
-   exactly the workspace version: the archive is named from the tag, while
-   the binary reports the version, so a mismatch would publish one version
-   under the other's name. The version's `CHANGELOG.md` section must exist
-   and list something; `--notes` writes it to `release-notes.md`, the
-   release notes.
-3. Install the GTK, libadwaita and GStreamer development packages, and
-   GStreamer's base and good plugin sets, which the voice and sound-cue tests
-   need.
-4. Download and unpack the `tdlib` artifact into `third_party/td`, and
-   install the newest stable Rust with `rustfmt` and `clippy`.
-5. **Format check**: `cargo fmt --all --check`.
-6. **Clippy**: `cargo clippy --locked --workspace --all-targets -- -D warnings`.
-7. **Tests**: `cargo test --locked --workspace`.
-8. **Release build (no credentials)**:
+1. Check out the commit `source` named, install the GTK, libadwaita and
+   GStreamer development packages and GStreamer's base and good plugin
+   sets, which the voice and sound-cue tests need, and unpack TDLib.
+2. Install the newest stable Rust with `rustfmt` and `clippy`; on the arm64
+   runner, from rustup.rs when the image has no rustup.
+3. **Format check** and **Clippy**, on x86_64 only, since neither depends on
+   the processor: `cargo fmt --all --check` and
+   `cargo clippy --locked --workspace --all-targets -- -D warnings`.
+4. **Tests**, on both: `cargo test --locked --workspace`.
+5. **Release build (no credentials)**:
    `cargo build --locked --release -p tg-gtk`, and the SHA-256 of
    `target/release/lingram` is kept. Everything is compiled once with no
    secret in any environment, so no dependency's build script ever sees the
    credentials.
-9. **Release build (credentials from secrets)**: the same command with
+6. **Release build (credentials from secrets)**: the same command with
    `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` set from repository secrets in
    this step's environment only. A missing secret fails the build rather than
    shipping a binary that would ask every user for credentials. Cargo
    recompiles only the crates whose `option_env!` reads changed (`tg-core`
    and the crates above it), so what runs with the secrets in its environment
    is `rustc`, the procedural macros those crates expand, and the linker.
-10. **Credentials are baked into the binary**: the new digest must differ
-    from the first. This proves Cargo noticed the change without the step
-    needing the secrets or searching the binary for them.
-11. **RUNPATH is exactly $ORIGIN**: read with `readelf -d`.
-12. **libtdjson carries no search path beyond $ORIGIN**: every non-link
-    `libtdjson.so*` must have no RPATH or RUNPATH, or exactly `$ORIGIN`.
-13. **Assemble artifact** (see below), and upload it with
-    `release-notes.md` as the artifact `release`, kept for one day.
+7. **Credentials are baked into the binary**: the new digest must differ
+   from the first. This proves Cargo noticed the change without the step
+   needing the secrets or searching the binary for them.
+8. **Assemble the archive**: `scripts/setup-ntgcalls.sh --arch` downloads
+   and checks the NTgCalls build for the processor, and
+   `scripts/assemble-release.sh` makes the archive (see
+   [the archive](#the-archive)).
+9. **The archive starts**: the unpacked `lingram --version` must print
+   `Lingram X.Y.Z`. The archive is uploaded as `archive-<processor>`.
+
+### Job packages
+
+Needs `build`; runs with `contents: read` (60-minute limit), once per
+processor. It installs `dpkg-dev`, `rpm` and Lingram's own runtime
+libraries (`dpkg-shlibdeps` names the package of each library the binaries
+link by asking the package database), runs
+`scripts/build-packages.sh ARCHIVE dist` and copies `packaging/install.sh`
+beside them, then runs `scripts/test-packages.sh dist <processor>`, which
+in containers:
+
+- unpacks the archive on Ubuntu 24.04 and runs `lingram --version`;
+- installs the deb with `apt` on Ubuntu 24.04 and Debian 13, and the rpm
+  with `dnf` on Fedora and with `zypper` on openSUSE Leap, checks that every
+  installed file is the archive's, that the menu entry, icon and metainfo
+  are in place, runs `lingram --version` from `/`, and removes the package;
+- runs the install script on Ubuntu as a user with `sudo`, and as root on
+  Fedora and Arch Linux (x86_64 only, which is all Arch publishes): the
+  libraries installed for real, a second run that finds nothing to do and
+  clears a stale half-written copy, a bad checksum refused, `--uninstall`
+  keeping the user's data, a prefix with a space in it, and, as root with
+  no terminal, a refusal to install libraries without `--yes`.
+
+The deb, the rpm and `install.sh` are uploaded as `packages-<processor>`.
 
 ### Job flatpak
 
-Needs `build`; runs with `contents: read` and no secrets (60-minute limit).
-It turns the archive `build` made into a Flatpak bundle, for people who
-would rather not install GTK, libadwaita, GStreamer and NTgCalls themselves
-(invariant 185).
+Needs `build`; runs with `contents: read` and no secrets (60-minute limit),
+once per processor (see [the Flatpak](#the-flatpak)).
 
-1. Check out the repository and install `flatpak`, `flatpak-builder`,
-   `desktop-file-utils`, `appstream`, `unzip` (with which `flatpak-builder`
-   unpacks the NTgCalls archive), `librsvg2-common` (gdk-pixbuf's SVG
-   loader, with which `flatpak` validates the exported icon) and the AT-SPI
-   check's packages.
+1. Install `flatpak`, `flatpak-builder`, `desktop-file-utils`, `appstream`,
+   `librsvg2-common` (gdk-pixbuf's SVG loader, with which `flatpak`
+   validates the exported icon) and the AT-SPI check's packages.
 2. **Allow user namespaces**: bubblewrap, which every Flatpak build and run
    goes through, needs one, and Ubuntu 24.04 confines them with AppArmor.
-3. Download the `release` artifact.
-4. **Build the Flatpak**: `scripts/build-flatpak.sh` with the archive. It
-   runs the version check against the archive's name, validates the
-   desktop entry and the metainfo, requires the manifest to pin the NTgCalls
-   version and checksum `scripts/setup-ntgcalls.sh` pins, adds Flathub from
-   a `.flatpakrepo` pinned by SHA-256 (it carries the key every runtime
-   download is verified with), builds `packaging/flatpak/dev.lingram.Lingram.yml`
-   with `flatpak-builder`, which compiles nothing, and refuses a bundle whose
-   `lingram` differs byte for byte from the archive's. The bundle is
-   `lingram-<version>-linux-x86_64.flatpak`, on the branch `stable`, with
-   Flathub named as the place its runtime comes from. The manifest turns
-   AppStream composition off (`appstream-compose: false`): the SDK's
-   composer reads the icon through glycin, whose loader needs a nested
-   sandbox, a user session bus and Flatpak's portal, which a runner lacks.
-   The metainfo is installed and validated as it is.
-5. **AT-SPI check through the Flatpak**: installs the bundle for the user
-   and runs `scripts/check-atspi.sh --flatpak dev.lingram.Lingram`, the
-   accessibility workflow's check in English and Turkish, with the fixture
-   started by `flatpak run`, so the tree is the one Orca reaches through
-   Flatpak's accessibility bus.
-6. Upload the bundle as the artifact `flatpak`, kept for one day.
+3. **Build the Flatpak**: `scripts/build-flatpak.sh` with the archive.
+4. **AT-SPI check through the Flatpak**: installs the unsigned bundle for
+   the user and runs `scripts/check-atspi.sh --flatpak dev.lingram.Lingram`,
+   the accessibility workflow's check in English and Turkish, with the
+   fixture started by `flatpak run`, so the tree is the one Orca reaches
+   through Flatpak's accessibility bus.
+5. Upload the OSTree repository, tarred, as `flatpak-repo-<processor>`.
+
+### Job sign
+
+Needs `flatpak`; runs with `contents: read` (45-minute limit). It unpacks
+every processor's repository and runs `scripts/sign-flatpak.sh --site site
+--bundles bundles REPO…`, which merges them into one repository, signs it
+and writes the Pages site and the signed bundles (see
+[the Flatpak repository](#the-flatpak-repository)). The signing step's
+environment holds `FLATPAK_GPG_PRIVATE_KEY` only when the run publishes; a
+publishing run without it fails, and a dry run signs with a throwaway key.
+Then `scripts/test-flatpak-site.sh` checks the result as a user meets it,
+under `dbus-run-session`: it adds the repository from the site's
+`.flatpakrepo`, lists Lingram in it, installs the signed x86_64 bundle,
+which must name the repository as its origin, and runs
+`lingram --version` in it. The bundles are uploaded as `flatpak-bundles`
+and the site as the Pages artifact.
+
+### Job publish
+
+Needs `build`, `packages` and `sign`, and runs only when publishing
+(20-minute limit). It downloads every archive, package, bundle and
+`install.sh`, writes `SHA256SUMS` over them all, and, in a public
+repository, signs a provenance attestation for each with
+`actions/attest-build-provenance`. Then it runs the runner's own `gh`, not a
+third-party action:
+
+```sh
+gh release create "v$VERSION" assets/* \
+  --repo "$GITHUB_REPOSITORY" --verify-tag \
+  --title "Lingram $VERSION" --notes-file release-notes.md \
+  --latest="$LATEST" $prerelease
+```
+
+The release is titled with the version, and its notes are the version's
+`CHANGELOG.md` section. A version with a pre-release part (`1.1.0-rc.1`)
+adds `--prerelease`; `--latest` is what `source` decided. The install
+script downloads from GitHub's latest release, so an older line's patch
+never reaches it. The job compiles nothing, runs none of the project's code
+and sees no secret.
+
+### Job pages
+
+Runs only when publishing a version that becomes the latest, in a public
+repository; holds only `pages: write` and `id-token: write`. It deploys the
+site `sign` made with `actions/deploy-pages`, to the `github-pages`
+environment, whose deployment policy admits `main` and `v*` tags. Every
+installed Flatpak updates from it.
+
+### The archive
+
+`scripts/assemble-release.sh --binary --tdlib --ntgcalls --arch --out`
+makes `lingram-<version>-linux-<processor>.tar.gz`, with `<version>` read
+from `Cargo.toml` and `<processor>` `x86_64` or `aarch64`. It unpacks to
+one directory of the same name holding:
+
+- `lingram`, the release binary;
+- `libtdjson.so*`, copied with symbolic links preserved;
+- `libntgcalls.so`, NTgCalls stripped of its debug sections (124 MB to
+  about 50 MB) and nothing else;
+- `share/applications`, `share/icons/hicolor/scalable/apps` and
+  `share/metainfo`, the desktop entry, icon and metainfo;
+- `README.md`, `CHANGELOG.md`, `LICENSE`, and `licenses/ntgcalls/` with
+  NTgCalls' licence and notices.
+
+Before it writes anything, it refuses an ELF file built for another
+processor (`readelf -h`), a binary whose RUNPATH is not exactly `$ORIGIN`,
+and a library with any search path but `$ORIGIN` (invariant 99). The
+archive is reproducible: sorted names, owner and group 0, every time the
+commit's time (or `SOURCE_DATE_EPOCH`), and `gzip -n`.
+
+Every other form is made from this archive and carries its binary and
+libraries byte for byte (invariant 186). The binary finds `libtdjson` and
+`libntgcalls` beside itself through its `$ORIGIN` RUNPATH, which resolves
+through the symbolic link each package puts on the `PATH`.
+
+### The deb and the rpm
+
+`scripts/build-packages.sh ARCHIVE OUTDIR` makes
+`lingram_<version>_<amd64|arm64>.deb` and
+`lingram-<version>-1.<x86_64|aarch64>.rpm`, a pre-release's `-` becoming
+`~` so that it sorts before the release. Both install the archive's files
+in `/usr/lib/lingram`, with `/usr/bin/lingram` linking to the binary, the
+share files under `/usr/share`, and the licences and documents where each
+format puts them.
+
+- The deb's control file is `packaging/deb/control.in`; its `Depends` are
+  what `dpkg-shlibdeps` finds for the binaries, the bundled libraries
+  excluded, plus GStreamer's base and good plugins; it recommends
+  WebKitGTK, libmpv and GStreamer's libav plugin and suggests `ffmpeg`.
+  `packaging/deb/copyright` names the three licences.
+- The rpm is built with `rpmbuild` from `packaging/rpm/lingram.spec.in`.
+  Its requirements are rpm's own soname scan, the bundled libraries
+  excluded, plus the plugins as boolean requirements that hold under
+  Fedora's and openSUSE's names alike. rpm's stripping and debug packages
+  are turned off: they would change the binary.
+
+The script refuses packages whose dependencies do not name GTK, or that
+require the bundled libraries from the system.
+
+### The Flatpak
+
+`scripts/build-flatpak.sh ARCHIVE` builds
+`packaging/flatpak/dev.lingram.Lingram.yml` from the archive for the
+archive's processor, which must be Flatpak's default one, into the OSTree
+repository `target/flatpak/repo`, on the branch `stable`, and exports the
+unsigned bundle `target/flatpak/lingram-<version>-linux-<processor>.flatpak`.
+It validates the archive's desktop entry and metainfo, adds Flathub from a
+`.flatpakrepo` pinned by SHA-256 (it carries the key every runtime download
+is verified with), builds with `flatpak-builder`, which compiles nothing,
+and refuses a build whose `lingram`, `libntgcalls.so` or `libtdjson` differ
+byte for byte from the archive's. The manifest turns AppStream composition
+off (`appstream-compose: false`): the SDK's composer reads the icon through
+glycin, whose loader needs a nested sandbox, a user session bus and
+Flatpak's portal, which a runner lacks. The metainfo is installed and
+validated as it is.
 
 The manifest follows the GNOME runtime's branch (`runtime-version`) rather
 than a commit: the runtime's security updates reach users from Flathub
@@ -262,7 +448,7 @@ without a Lingram release, which is the point of using it. A new branch is
 taken deliberately, by changing `runtime-version`, once the Flatpak's
 AT-SPI check passes on it.
 
-To build the bundle locally from a release archive:
+To build and check it locally from a release archive:
 
 ```sh
 scripts/build-flatpak.sh lingram-<version>-linux-x86_64.tar.gz
@@ -270,46 +456,54 @@ flatpak install --user target/flatpak/lingram-<version>-linux-x86_64.flatpak
 scripts/check-atspi.sh --flatpak dev.lingram.Lingram
 ```
 
-### Job publish
+### The Flatpak repository
 
-Needs `build` and `flatpak`; the only job with `contents: write` (15-minute
-limit). It downloads the `release` and `flatpak` artifacts and runs the
-runner's own `gh`, not a third-party action:
+`scripts/sign-flatpak.sh --site DIR --bundles DIR REPO…` pulls every
+processor's commit into one archive-mode repository and signs each commit
+and the summary with the key in `FLATPAK_GPG_PRIVATE_KEY`, which must match
+`packaging/flatpak/dev.lingram.Lingram.gpg` (invariant 187). It writes the
+GitHub Pages site:
 
-```sh
-gh release create "$GITHUB_REF_NAME" "$ARTIFACT" "$BUNDLE" \
-  --repo "$GITHUB_REPOSITORY" --verify-tag \
-  --title "Lingram $version" --notes-file release-notes.md $prerelease
-```
+- `repo/`, the signed repository, with static deltas;
+- `lingram.flatpakref`, which `flatpak install --from` takes: the
+  application, the branch, the repository's address, its key, and Flathub
+  as the source of the runtime;
+- `lingram.flatpakrepo`, the repository alone, for `flatpak remote-add`;
+- `dev.lingram.Lingram.gpg`, the public key;
+- `index.html`, a page saying how to install, update and remove, from
+  `packaging/flatpak/index.html.in`;
+- `version.txt` and `.nojekyll`.
 
-The release is titled with the version, and its notes are the version's
-`CHANGELOG.md` section. A version with a pre-release part (`1.1.0-rc.1`)
-adds `--prerelease`, so GitHub never marks it as the latest release.
+The bundles it writes are signed and name the repository's address, so a
+copy installed from a bundle updates from the repository. The site's
+address is `https://whoknowsla.github.io/Lingram`;
+`LINGRAM_FLATPAK_URL` overrides it for a fork. Without a key in the
+environment it signs with a throwaway key that expires within a day.
 
-It compiles nothing, runs none of the project's code and sees no secret.
+### Checksums and provenance
 
-### Archive layout and naming
+`SHA256SUMS` lists every file the release offers. The install script
+checks its download against it, and users can check any file with
+`sha256sum --check --ignore-missing SHA256SUMS`. In a public repository
+each file also has a provenance attestation, which
+`gh attestation verify FILE --repo whoknowsla/Lingram` checks against the
+workflow and commit that built it.
 
-The archive is `lingram-<version>-linux-x86_64.tar.gz`, where `<version>` is
-the tag without its `v`. It unpacks to one directory of the same name
-holding:
+### The install script
 
-- `lingram`, the release binary;
-- `libtdjson.so*`, copied with symbolic links preserved;
-- `README.md` and `CHANGELOG.md`;
-- `LICENSE`. The step refuses to publish if the repository has no
-  `LICENSE`, because the GPL travels with every copy of the program.
-
-The binary finds `libtdjson` beside itself through its `$ORIGIN` RUNPATH.
-NTgCalls is not in the archive; on the user's machine it is found through
-`LINGRAM_NTGCALLS_LIB`, the binary's own directory or the system's library
-paths (see [loading NTgCalls](media-and-calls.md#loading-ntgcalls)).
-
-### Checksums
-
-The workflow does not publish a checksum file. The only digests it computes
-are the two internal SHA-256 values that prove the credentials changed the
-binary; neither is attached to the release.
+`packaging/install.sh`, attached to every release, is what
+`curl -fsSL https://github.com/whoknowsla/Lingram/releases/latest/download/install.sh | sh`
+runs. It is POSIX `sh`, with its body in functions called on the last line.
+It finds the newest version from where GitHub's `releases/latest` redirects
+(or takes `--version`), downloads the archive and `SHA256SUMS` over HTTPS,
+checks the one against the other, and installs into `~/.local`, or
+`/usr/local` as root, or `--prefix`: the archive in `lib/lingram`, a link
+`bin/lingram`, the menu entry with `Exec=` set to the full path, the icon
+and the metainfo. It reads `/etc/os-release` to find `apt`, `dnf`, `pacman`
+or `zypper`, names the missing required and optional packages, and installs
+them only after asking on `/dev/tty`. The rules it keeps are invariant 188;
+its user-facing description is the user guide's
+[Installation](../user-guide/installation.md#installing-with-the-install-script).
 
 ## Dependabot
 
@@ -384,36 +578,89 @@ workflow and of the release, holds the pieces together:
   which software centres and the Flatpak show, is that version on that
   section's date.
 
+`scripts/version.py bump X.Y.Z` raises the version (see
+[cutting a release](#cutting-a-release)). `scripts/version.py date
+[--date YYYY-MM-DD]` moves the newest release, which must be the current
+version, to today or the given day in both `CHANGELOG.md` and the metainfo,
+for a version raised on one day and tagged on a later one, as 1.0.0 was; it
+refuses a date before the release below it. `scripts/release.sh` runs
+whichever of the two applies.
+
 ## Cutting a release
 
-1. Make sure the repository secrets `TELEGRAM_API_ID` and
-   `TELEGRAM_API_HASH` are set; the build fails without them.
-2. Choose the new version from what is under `## Unreleased` in
-   `CHANGELOG.md` (see [what each part means](#what-each-part-of-the-version-means)),
-   and raise it:
+Releases are made from `main`, by one command:
 
-   ```sh
-   python3 scripts/version.py bump 1.1.0
-   ```
+```sh
+scripts/release.sh 1.1.0
+```
 
-   This refuses a version that is not newer and an empty `## Unreleased`.
-   It moves the Unreleased entries into a `## 1.1.0 - <today>` section, adds
-   the release to the metainfo, sets `version` in `Cargo.toml`, lets Cargo
-   update `Cargo.lock` (offline; no dependency changes), and runs the check.
-   Read the new section, then commit the four files as
-   `chore(release): 1.1.0`.
-3. Run the gates locally: `cargo fmt --all --check`,
-   `cargo clippy --workspace --all-targets -- -D warnings`,
-   `cargo test --workspace` and `scripts/check-atspi.sh`, plus a manual pass
-   with Orca for interface changes (see [testing](testing.md)).
-4. Once the commit is on `main`, tag it with the matching tag and push the
-   tag:
+Choose the version from what is under `## Unreleased` in `CHANGELOG.md`
+(see [what each part means](#what-each-part-of-the-version-means)). The
+script:
 
-   ```sh
-   git tag -a v1.1.0 -m 'Lingram 1.1.0'
-   git push origin v1.1.0
-   ```
+1. refuses unless `main` is checked out, clean, and the same as
+   `origin/main` after a fetch, and the tag `v1.1.0` does not exist yet;
+2. raises the version with `scripts/version.py bump 1.1.0`, which refuses a
+   version that is not newer and an empty `## Unreleased`, moves the
+   entries into a `## 1.1.0 - <today>` section, adds the release to the
+   metainfo, sets `version` in `Cargo.toml` and lets Cargo update
+   `Cargo.lock` offline; or, when 1.1.0 is already the current version and
+   was never tagged, dates it today with `scripts/version.py date`;
+3. runs the gates: `cargo fmt --all --check`, Clippy, `cargo test` and the
+   release tools' tests (`--skip-checks` leaves them to the workflow);
+4. prints the release notes and asks before it changes anything outside
+   the working tree (`--yes` does not ask);
+5. commits `chore(release): 1.1.0`, tags `v1.1.0` and pushes `main` and the
+   tag together with `git push --atomic`, so neither arrives without the
+   other;
+6. with `gh` installed, follows the release workflow's run until it ends,
+   printing one line each time its state changes, never redrawing, and on a
+   failure lists the failed jobs and steps.
 
-5. Watch the Release workflow. If any gate fails, nothing is published; fix
-   the problem and push the tag again (a re-pushed tag waits for any run
-   still going).
+Interface changes still need `scripts/check-atspi.sh` and a manual pass with
+Orca before the release (see [testing](testing.md)); the script does not run
+them.
+
+Other ways:
+
+- `scripts/release.sh --remote 1.1.0`, or the Release workflow's **Run
+  workflow** button with publish on and the version filled in, does the
+  same on GitHub instead: the `bump` job commits, tags and pushes, and the
+  run publishes. Nothing is needed locally but `gh`.
+- `scripts/release.sh --dry-run [BRANCH]`, or the button with publish off,
+  runs the whole workflow on a branch, by default the current one as
+  pushed, and publishes nothing. Do one before a release that changes the
+  workflow or the packaging; download the run's artifacts to try the
+  packages.
+- Pushing a tag by hand still works: commit the version raised by
+  `scripts/version.py bump`, then
+  `git tag -a v1.1.0 -m 'Lingram 1.1.0' && git push origin main v1.1.0`.
+
+If any gate fails, nothing is published. Fix the problem on `main`, delete
+the tag locally and on `origin`, and release again, or re-run the failed
+jobs when the failure was the runner's. A failed `pages` job after a
+successful `publish` can be re-run on its own.
+
+## Setting up a repository for releases
+
+Once per repository, and again only when the signing key changes:
+
+1. Set the secrets `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` to the
+   project's Telegram application (`gh secret set`); the build fails
+   without them.
+2. Make the repository public. GitHub Pages, the free arm64 runners and
+   provenance attestations need it; until then releases are x86_64 only
+   unless a run asks for aarch64, and installed Flatpaks have nowhere to
+   update from.
+3. Run `scripts/setup-release-repo.sh`. It makes the Flatpak signing key
+   unless it exists, in `~/.local/share/lingram-release/gnupg` (RSA 4096, no
+   expiry), exports the private key to
+   `~/.local/share/lingram-release/flatpak-signing-key.asc` (mode `0600`),
+   copies the public key to `packaging/flatpak/dev.lingram.Lingram.gpg`,
+   stores the private key as the secret `FLATPAK_GPG_PRIVATE_KEY`, turns on
+   GitHub Pages with the workflow as its source, and limits the
+   `github-pages` environment's deployments to `main` and `v*` tags.
+   `--key-only` stops after the secret, for a private repository.
+4. Commit the public key if it changed, and keep a copy of the private key
+   somewhere safe other than this computer: losing it means every installed
+   Flatpak has to re-add the repository by hand.

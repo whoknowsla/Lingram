@@ -423,20 +423,44 @@ with its reason, in the manifest and here.
 - **Least privilege in the release.** Workflows default to read-only
   contents. In the release, TDLib is compiled in a job with no secrets; the
   credentials exist only in the environment of one build step, after
-  everything has already been compiled once without them; and the only job
-  with `contents: write` compiles and runs nothing of the project's, and
-  uses the runner's own `gh` rather than a third-party action.
+  everything has already been compiled once without them; and the two jobs
+  with `contents: write` compile nothing. `bump`, which the Run workflow
+  button's publish uses to commit the version and push the tag, runs only
+  `scripts/release.sh` and `version.py`, with Cargo downloading the locked
+  crates and resolving metadata offline; `publish` runs nothing of the
+  project's and uses the runner's own `gh` rather than a third-party action.
+  `pages` holds only `pages: write`.
 - **No restored caches in a release.** The release builds TDLib from the
   pinned commit every time and never restores it from the Actions cache,
   because a cache entry can be written by any job on the default branch,
   including every build script and procedural macro in `Cargo.lock`.
 - **Checkouts drop their credentials** (`persist-credentials: false`), and
   every cargo command resolves with `--locked`.
-- **The Flatpak repackages, it does not rebuild.** The bundle carries the
-  release archive's `lingram`, compared byte for byte, so every check the
-  release ran covers it. NTgCalls is pinned by checksum, and Flathub's
-  `.flatpakrepo`, which carries the key every runtime download is verified
-  with, is pinned by SHA-256 in `scripts/build-flatpak.sh`.
+- **Every form repackages, none rebuilds** (invariant 186). The deb, the
+  rpm, the Flatpak and the install script carry the release archive's
+  `lingram`, `libtdjson` and `libntgcalls`, compared byte for byte, so every
+  check the release ran covers them. NTgCalls is pinned by checksum in
+  `scripts/setup-ntgcalls.sh`, and Flathub's `.flatpakrepo`, which carries
+  the key every runtime download is verified with, is pinned by SHA-256 in
+  `scripts/build-flatpak.sh`.
+- **A signed Flatpak repository** (invariant 187). Installed Flatpaks
+  update from GitHub Pages, so the repository and every commit in it are
+  signed, and Flatpak refuses an update the key did not sign. The private
+  key, `FLATPAK_GPG_PRIVATE_KEY`, reaches only the signing step of a run
+  that publishes; `scripts/sign-flatpak.sh` refuses a key that does not
+  match `packaging/flatpak/dev.lingram.Lingram.gpg`, and a dry run signs
+  with a throwaway key. If the key is lost or leaks, make a new one with
+  `scripts/setup-release-repo.sh --key-only`, commit its public half, and
+  tell users to remove and re-add the `lingram` remote: Flatpak trusts only
+  the key it was given.
+- **Checksums and provenance.** Every file a release offers is listed in
+  `SHA256SUMS`, which the install script checks before it unpacks anything
+  (invariant 188); in a public repository each file also has a provenance
+  attestation signed through Sigstore, which `gh attestation verify` checks.
+  The deb and the rpm are not signed with a key of their own.
+- **The install script asks before root** (invariant 188). It uses `sudo`
+  only after the user answers on the terminal, or with `--yes`, refuses a
+  prefix every user can write to, and never removes the user's data.
 
 The workflows are described in detail in
 [CI and releases](ci-and-releases.md).

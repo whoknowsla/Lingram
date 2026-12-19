@@ -126,8 +126,8 @@ Fix:
    `/usr/local/lib` or `/usr/lib`, or set `LINGRAM_NTGCALLS_LIB` to its path.
 3. Restart Lingram.
 
-On anything but Linux on x86_64 the script refuses to install, because its
-pinned archive holds an x86_64 build only; a library of the wrong
+On anything but Linux on x86_64 or aarch64 the script refuses to install,
+because NTgCalls publishes builds for those two only; a library of the wrong
 architecture could not load. Build NTgCalls for your machine from its
 sources and point `LINGRAM_NTGCALLS_LIB` at the result.
 

@@ -42,11 +42,16 @@ to know about is spoken.
   store is available rather than storing messages unencrypted in silence.
 - `lingram --version` prints the version and `lingram --help` the options,
   without opening a window.
-- Two downloads for x86_64 Linux. A Flatpak bundle runs on any distribution
-  with Flatpak and needs no libraries installed, calls and the web engine
-  included. A release archive carries the Lingram binary, the TDLib library
-  it is built against, the licence and this changelog, and uses the system's
-  libraries.
+- Releases for Linux on x86_64 and aarch64, calls included on both. One
+  command, `curl -fsSL
+  https://github.com/whoknowsla/Lingram/releases/latest/download/install.sh
+  | sh`, installs Lingram in the home folder with its menu entry, checks the
+  download, asks before installing the system libraries it needs, and
+  updates it when run again. A signed Flatpak repository installs Lingram
+  with everything it needs on any distribution and updates it with the other
+  Flatpak applications. Each release also has deb packages for Debian and
+  Ubuntu, rpm packages for Fedora and openSUSE, a plain archive, and a
+  `SHA256SUMS` file covering every download.
 
 What Lingram does not do yet is listed on the User Guide's Limitations page,
 `docs/user-guide/limitations.md`.

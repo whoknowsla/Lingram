@@ -31,10 +31,13 @@ The tracked files and directories at the root of the repository are:
 - `crates/`: the five workspace crates.
 - `docs/`: this documentation and the user guide, as two mdBook projects.
 - `scripts/`: the NTgCalls installer, the accessibility check, the
-  documentation check, the version tool and the Flatpak build.
+  documentation check, the version tool, and the release's scripts: one
+  command to release, and the archive, packages and Flatpak builds and their
+  tests.
 - `packaging/`: the desktop entry, the application icon and the AppStream
-  metadata (`dev.lingram.Lingram.*`), and the Flatpak manifest in
-  `packaging/flatpak/`.
+  metadata (`dev.lingram.Lingram.*`), the install script (`install.sh`),
+  the deb and rpm templates (`deb/`, `rpm/`), and the Flatpak manifest,
+  signing key and repository page in `packaging/flatpak/`.
 - `CHANGELOG.md`: every user-visible change, newest first, under
   `## Unreleased` until a release gives it a dated section (see
   [versioning](ci-and-releases.md#versioning)).
@@ -300,18 +303,34 @@ Shared widget and accessibility infrastructure:
 ## scripts
 
 - `scripts/setup-ntgcalls.sh`: downloads, verifies and installs the pinned
-  NTgCalls build (see
+  NTgCalls build for x86_64 or aarch64 (see
   [installing NTgCalls](getting-started.md#installing-ntgcalls-for-calls)).
 - `scripts/check-atspi.sh`: builds `lingram`, then runs the accessibility
   check under Xvfb and a private D-Bus session, in English and in Turkish;
   with `--flatpak APP_ID` it checks an installed Flatpak instead.
-- `scripts/build-flatpak.sh`: builds the Flatpak bundle from a release
-  archive (see [the release workflow](ci-and-releases.md#job-flatpak)).
+- `scripts/release.sh`: cuts a release with one command, or starts a dry
+  run (see [cutting a release](ci-and-releases.md#cutting-a-release)).
+- `scripts/release-latest.py`: whether a version becomes the latest release.
+- `scripts/test_release_tools.py`: tests of the two Python release tools.
+- `scripts/assemble-release.sh`: the release archive, from the binary, TDLib
+  and NTgCalls (see [the archive](ci-and-releases.md#the-archive)).
+- `scripts/build-packages.sh`: the deb and the rpm, from the archive.
+- `scripts/test-packages.sh`: installs and starts the archive, the packages
+  and the install script in distribution containers.
+- `scripts/build-flatpak.sh`: builds the Flatpak repository and bundle from
+  a release archive (see [the Flatpak](ci-and-releases.md#the-flatpak)).
+- `scripts/sign-flatpak.sh`: signs the Flatpak repository and bundles and
+  writes the GitHub Pages site.
+- `scripts/test-flatpak-site.sh`: checks the signed repository as a user's
+  Flatpak meets it.
+- `scripts/setup-release-repo.sh`: once per repository: the signing key,
+  its secret, and GitHub Pages.
 - `scripts/check_atspi.py`: the check itself: it launches the fixture and
   asserts its AT-SPI tree (see [testing](testing.md#the-deterministic-at-spi-fixture)).
 - `scripts/check-docs.py`: the documentation's structure and links.
 - `scripts/version.py`: `check` holds `Cargo.toml`, `Cargo.lock` and
-  `CHANGELOG.md` to one version; `bump` raises it for a release (see
+  `CHANGELOG.md` to one version; `bump` raises it for a release, and `date`
+  moves a raised version to the day it is tagged (see
   [versioning](ci-and-releases.md#versioning)).
 
 ## build-support
