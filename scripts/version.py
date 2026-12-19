@@ -36,6 +36,13 @@ today (or `--date`); adds the release to the AppStream metadata; sets the
 version in Cargo.toml; lets Cargo update Cargo.lock; and runs the check. It
 commits nothing.
 
+    python3 -I scripts/version.py date [--date YYYY-MM-DD]
+
+moves the newest release, which must be the workspace version, to today (or
+`--date`) in CHANGELOG.md and the AppStream metadata, for a version raised
+on one day and tagged on a later one. It refuses a date before the release
+below it, and runs the check.
+
 Only the Python standard library is used. Exit status 1 lists every problem.
 """
 
@@ -276,6 +283,44 @@ def bump(new, date):
     return check()
 
 
+def redate(version, date, verify=True):
+    """Moves the newest release, which must be `version`, to `date`: its
+    CHANGELOG.md heading and its metainfo <release>. For a version that was
+    raised but not yet tagged, released on another day than it was raised."""
+    problems = []
+    text = CHANGELOG.read_text(encoding="utf-8") if CHANGELOG.exists() else ""
+    found = sections(text)
+    newest = RELEASED.match(found[1][0]) if len(found) > 1 else None
+    if newest is None or newest["version"] != version:
+        problems.append(f"CHANGELOG.md: the newest released section is not {version}")
+    older = RELEASED.match(found[2][0]) if len(found) > 2 else None
+    if older and date.isoformat() < older["date"]:
+        problems.append(
+            f"{date.isoformat()} is before {older['version']}, released {older['date']}"
+        )
+    metainfo = METAINFO.read_text(encoding="utf-8")
+    release = re.compile(rf'<release version="{re.escape(version)}" date="[^"]*"/>')
+    first = re.search(r"<release ", metainfo)
+    match = release.search(metainfo)
+    if not match or not first or match.start() != first.start():
+        problems.append(f"{METAINFO.name}: the newest release is not {version}")
+    if problems:
+        return report(problems)
+
+    old_heading = found[1][0]
+    new_heading = f"## {version} - {date.isoformat()}"
+    at = text.index(old_heading)
+    CHANGELOG.write_text(text[:at] + new_heading + text[at + len(old_heading):], encoding="utf-8")
+    METAINFO.write_text(
+        metainfo[: match.start()]
+        + f'<release version="{version}" date="{date.isoformat()}"/>'
+        + metainfo[match.end():],
+        encoding="utf-8",
+    )
+    print(f"Dated {version} {date.isoformat()}.")
+    return check() if verify else 0
+
+
 def report(problems):
     for problem in problems:
         print(problem, file=sys.stderr)
@@ -294,9 +339,18 @@ def main():
         "--date", type=datetime.date.fromisoformat, default=datetime.date.today(),
         help="the release date (default: today)",
     )
+    dating = commands.add_parser(
+        "date", help="move the newest release, not yet tagged, to another day"
+    )
+    dating.add_argument(
+        "--date", type=datetime.date.fromisoformat, default=datetime.date.today(),
+        help="the release date (default: today)",
+    )
     args = parser.parse_args()
     if args.command == "check":
         return check(args.tag, args.notes)
+    if args.command == "date":
+        return redate(workspace_version()[0], args.date)
     return bump(args.version, args.date)
 
 
