@@ -111,3 +111,24 @@ jobs:
 
       - name: Tests
         run: cargo test --locked --workspace
+
+  # The release and install scripts: ShellCheck over every shell script, and
+  # the Python release tools' tests. Neither needs the workspace built.
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # One ShellCheck version everywhere, pinned by digest: a newer one
+      # adds checks, and a gate that changes under a commit is no gate.
+      - name: ShellCheck
+        run: |
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt \
+            koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f \
+            scripts/*.sh packaging/install.sh
+
+      - name: Release tools
+        run: python3 -I -m unittest discover -s scripts -p 'test_*.py'
