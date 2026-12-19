@@ -6,7 +6,7 @@
 #   scripts/check-atspi.sh --flatpak APP_ID      # an installed Flatpak
 set -eu
 
-project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
 
 case "$#:${1:-}" in

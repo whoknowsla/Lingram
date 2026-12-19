@@ -27,7 +27,7 @@ for tool in flatpak flatpak-builder desktop-file-validate appstreamcli unzip cur
 done
 [ -f "$1" ] || fail "no such archive: $1"
 archive=$(realpath -- "$1")
-project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
 
 app_id=dev.lingram.Lingram
