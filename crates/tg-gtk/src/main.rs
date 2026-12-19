@@ -62,15 +62,39 @@ mod web_window;
 mod webkit;
 mod widgets;
 
+use std::ffi::OsString;
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use tg_core::config::{data_dir, ApiCredentials};
 use tg_core::settings::AppSettings;
+use tg_i18n::t;
 
 const APP_ID: &str = "dev.lingram.Lingram";
+/// Where `lingram --help` sends people for everything else.
+const USER_GUIDE: &str =
+    "https://github.com/whoknowsla/Lingram/blob/main/docs/user-guide/introduction.md";
 
 fn main() -> glib::ExitCode {
+    // Answered before anything else starts: no display, no credentials and no
+    // data directory are needed, so installers and packages can run
+    // `lingram --version` to check that the program and its libraries load.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match command_line(&args) {
+        CommandLine::Version => {
+            println!("Lingram {}", env!("CARGO_PKG_VERSION"));
+            return glib::ExitCode::SUCCESS;
+        }
+        CommandLine::Help => {
+            // The system's language: reading the saved choice could move an
+            // unreadable settings file aside, and help changes nothing.
+            choose_language(None);
+            println!("{}", help_text());
+            return glib::ExitCode::SUCCESS;
+        }
+        CommandLine::Run => {}
+    }
+
     // Log to stderr; credentials are never part of any span or event.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -190,6 +214,42 @@ fn main() -> glib::ExitCode {
     code
 }
 
+/// What the command line asks for. Lingram takes no other options: anything
+/// else is ignored, as it always has been, so a launcher passing something
+/// unexpected still opens the window.
+#[derive(Debug, PartialEq, Eq)]
+enum CommandLine {
+    Run,
+    Version,
+    Help,
+}
+
+/// Reads the arguments after the program's name. Only the first counts.
+fn command_line(args: &[OsString]) -> CommandLine {
+    match args.first().and_then(|first| first.to_str()) {
+        Some("--version" | "-V") => CommandLine::Version,
+        Some("--help" | "-h") => CommandLine::Help,
+        _ => CommandLine::Run,
+    }
+}
+
+/// The usage `lingram --help` prints, in the interface language. The program
+/// and option names are what the user types, so they stay out of the
+/// sentences that are translated.
+fn help_text() -> String {
+    [
+        t!("cli-usage", program = "lingram"),
+        String::new(),
+        t!("cli-about"),
+        String::new(),
+        format!("  --version  {}", t!("cli-option-version")),
+        format!("  --help     {}", t!("cli-option-help")),
+        String::new(),
+        t!("cli-guide", url = USER_GUIDE),
+    ]
+    .join("\n")
+}
+
 /// Puts the interface language in force for the life of the process: the
 /// user's choice from Settings if they made one, the system's locale if not,
 /// English if the system's language does not ship (`tg_i18n::resolve`).
@@ -210,4 +270,39 @@ fn choose_language(chosen: Option<&str>) {
         std::env::set_var("LANGUAGE", language);
     }
     tracing::info!(language, "interface language");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(list: &[&str]) -> CommandLine {
+        let args: Vec<OsString> = list.iter().map(OsString::from).collect();
+        command_line(&args)
+    }
+
+    #[test]
+    fn command_line_asks_for_the_version_by_either_spelling() {
+        assert_eq!(read(&["--version"]), CommandLine::Version);
+        assert_eq!(read(&["-V"]), CommandLine::Version);
+    }
+
+    #[test]
+    fn command_line_asks_for_help_by_either_spelling() {
+        assert_eq!(read(&["--help"]), CommandLine::Help);
+        assert_eq!(read(&["-h"]), CommandLine::Help);
+    }
+
+    #[test]
+    fn command_line_without_a_known_option_opens_the_window() {
+        assert_eq!(read(&[]), CommandLine::Run);
+        assert_eq!(read(&["--unknown"]), CommandLine::Run);
+        assert_eq!(read(&["some-file"]), CommandLine::Run);
+    }
+
+    #[test]
+    fn command_line_reads_only_the_first_argument() {
+        assert_eq!(read(&["--help", "--version"]), CommandLine::Help);
+        assert_eq!(read(&["x", "--version"]), CommandLine::Run);
+    }
 }

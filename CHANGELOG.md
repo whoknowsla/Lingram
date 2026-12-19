@@ -40,6 +40,8 @@ to know about is spoken.
 - Privacy at rest: each account's message database is encrypted with a key
   kept in the desktop's password store, and Lingram says so when no password
   store is available rather than storing messages unencrypted in silence.
+- `lingram --version` prints the version and `lingram --help` the options,
+  without opening a window.
 - Two downloads for x86_64 Linux. A Flatpak bundle runs on any distribution
   with Flatpak and needs no libraries installed, calls and the web engine
   included. A release archive carries the Lingram binary, the TDLib library

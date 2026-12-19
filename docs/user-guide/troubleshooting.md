@@ -261,7 +261,9 @@ Report bugs and ask questions in the project's issue tracker at
 
 Include:
 
-- Lingram's version, from Settings > About;
+- Lingram's version, from Settings > About, or printed by `lingram --version`
+  in a terminal (`flatpak run dev.lingram.Lingram --version` for the
+  Flatpak);
 - your Linux distribution and desktop, and whether it runs X11 or Wayland;
 - your Orca version, if the problem concerns speech;
 - what you did, step by step, with the keys you pressed;

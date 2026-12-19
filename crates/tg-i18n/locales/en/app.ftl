@@ -274,3 +274,14 @@ notifications-secret-message = You have a new secret message
 notifications-new-message = You have a new message
 # A group message's notification: $name is who sent it, $text the message.
 notifications-sender-body = { $name }: { $text }
+
+## The command line
+
+# The first line `lingram --help` prints. $program is the program's name as
+# it is typed. "[option]" stands for one of the options listed below it.
+cli-usage = Usage: { $program } [option]
+cli-about = Lingram is a Telegram client built for the keyboard and the Orca screen reader. Start it without an option to open its window.
+cli-option-version = Print the version and exit.
+cli-option-help = Print this help and exit.
+# $url is the address of the User Guide on the web.
+cli-guide = User Guide: { $url }
