@@ -91,5 +91,73 @@ $name/share/metainfo/dev.lingram.Lingram.metainfo.xml"
         echo "the archive runs: Lingram $VERSION"'
 }
 
+# What every package must have put in place, run in the container after it
+# was installed: the archive's own binary and libraries, byte for byte, a
+# `lingram` on PATH that starts through its symbolic link from another
+# directory, and the desktop entry, icon and metadata.
+# shellcheck disable=SC2016 # expanded in the container
+installed_checks='
+    mkdir -p /tmp/archive
+    tar -xzf "/dist/$NAME.tar.gz" -C /tmp/archive
+    for file in lingram libntgcalls.so $(cd "/tmp/archive/$NAME" && ls libtdjson.so.*); do
+        cmp "/tmp/archive/$NAME/$file" "/usr/lib/lingram/$file"
+    done
+    test -L /usr/lib/lingram/libtdjson.so
+    test -f /usr/share/applications/dev.lingram.Lingram.desktop
+    test -f /usr/share/icons/hicolor/scalable/apps/dev.lingram.Lingram.svg
+    test -f /usr/share/metainfo/dev.lingram.Lingram.metainfo.xml
+    cd /
+    test "$(lingram --version)" = "Lingram $VERSION"
+    echo "installed and runs: Lingram $VERSION"
+'
+
+# A pre-release part is written with a tilde in both package formats, which
+# sorts it before the release it leads up to.
+package_version=$(printf '%s' "$version" | tr '-' '~')
+case "$arch" in
+    x86_64) deb_arch=amd64 ;;
+    aarch64) deb_arch=arm64 ;;
+esac
+deb=lingram_${package_version}_$deb_arch.deb
+rpm=lingram-$package_version-1.$arch.rpm
+
+check_deb() {
+    [ -f "$dist/$deb" ] || fail "no package $dist/$deb"
+    for image in ubuntu:24.04 debian:13; do
+        # shellcheck disable=SC2016
+        in_container "$image" "the deb" "
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq '/dist/$deb' >/dev/null
+            $installed_checks
+            apt-get remove -y -qq lingram >/dev/null
+            ! test -e /usr/bin/lingram
+            ! test -e /usr/lib/lingram
+            echo 'removed cleanly'"
+    done
+}
+
+check_rpm() {
+    [ -f "$dist/$rpm" ] || fail "no package $dist/$rpm"
+    # shellcheck disable=SC2016
+    in_container fedora:44 "the rpm" "
+        dnf install -y -q '/dist/$rpm' >/dev/null
+        $installed_checks
+        dnf remove -y -q lingram >/dev/null
+        ! test -e /usr/bin/lingram
+        echo 'removed cleanly'"
+    # zypper refuses an unsigned package unless told: the release's packages
+    # are checked by SHA256SUMS and their provenance attestation instead.
+    # shellcheck disable=SC2016
+    in_container opensuse/leap:16.0 "the rpm" "
+        zypper --non-interactive --quiet install --allow-unsigned-rpm '/dist/$rpm' diffutils >/dev/null
+        $installed_checks
+        zypper --non-interactive --quiet remove lingram >/dev/null
+        ! test -e /usr/bin/lingram
+        echo 'removed cleanly'"
+}
+
 check_archive
+check_deb
+check_rpm
 printf '\ntest-packages: every check passed for %s\n' "$name"
