@@ -495,8 +495,13 @@ pub fn comments_hint(keymap: &Keymap) -> String {
     }
 }
 
-/// The footer of a message that failed to send.
-pub fn failed_send_footer(keymap: &Keymap) -> String {
+/// The footer of a message that failed to send. It names a way to retry
+/// only when TDLib can retry the send (`can_retry`), as the message menu
+/// offers one only then.
+pub fn failed_send_footer(keymap: &Keymap, can_retry: bool) -> String {
+    if !can_retry {
+        return t!("shortcuts-failed-send-no-retry");
+    }
     match spoken(keymap, Command::RetrySend) {
         Some(chord) => t!("shortcuts-failed-send-key", chord = chord),
         None => t!("shortcuts-failed-send"),
@@ -798,18 +803,29 @@ mod tests {
         let mut overrides = Overrides::default();
         overrides.assign(Command::SaveFile, chord("F5"));
         let without = Keymap::new(&overrides);
-        assert_eq!(failed_send_footer(&defaults), "not sent, press F5 to retry");
         assert_eq!(
-            failed_send_footer(&without),
+            failed_send_footer(&defaults, true),
+            "not sent, press F5 to retry"
+        );
+        assert_eq!(
+            failed_send_footer(&without, true),
             "not sent, retry it from the message menu"
         );
+        // A send TDLib will not retry is not offered again anywhere.
+        for keymap in [&defaults, &without] {
+            assert_eq!(
+                failed_send_footer(keymap, false),
+                t!("shortcuts-failed-send-no-retry")
+            );
+            assert!(!failed_send_footer(keymap, false).contains("retry"));
+        }
         tg_i18n::with_language("tr", || {
             assert_eq!(
-                failed_send_footer(&defaults),
+                failed_send_footer(&defaults, true),
                 "gönderilmedi, yeniden denemek için F5 kısayoluna basın"
             );
             assert_eq!(
-                failed_send_footer(&without),
+                failed_send_footer(&without, true),
                 "gönderilmedi, mesaj menüsünden yeniden gönderebilirsiniz"
             );
         });

@@ -73,6 +73,10 @@ chats-message-failed = Not sent, retry available
 # $error is the reason, as Telegram gave it ("Message is too long"): see the
 # note at the top about such reasons.
 chats-message-failed-error = Not sent: { $error }, retry available
+# The same, for a message Telegram will not take again as it is: the message
+# menu offers no retry, so neither does this.
+chats-message-failed-no-retry = Not sent
+chats-message-failed-error-no-retry = Not sent: { $error }
 # When the user's own message was sent. $when chooses the case: today and
 # yesterday give the clock in $time ("14:05"), anything older gives the full
 # date in $date ("12 March 2026"). A message whose time is not known has no

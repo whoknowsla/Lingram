@@ -1974,12 +1974,16 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
 
     match &msg.sending_state {
         SendingState::Pending => parts.push(t!("chats-message-sending")),
-        SendingState::Failed { error, .. } => {
-            if error.is_empty() {
-                parts.push(t!("chats-message-failed"));
-            } else {
-                parts.push(t!("chats-message-failed-error", error = error.as_str()));
-            }
+        SendingState::Failed { error, can_retry } => {
+            parts.push(match (error.is_empty(), can_retry) {
+                (true, true) => t!("chats-message-failed"),
+                (false, true) => t!("chats-message-failed-error", error = error.as_str()),
+                (true, false) => t!("chats-message-failed-no-retry"),
+                (false, false) => t!(
+                    "chats-message-failed-error-no-retry",
+                    error = error.as_str()
+                ),
+            })
         }
         SendingState::Sent => {
             let when = When::of(msg.date, now_unix);
@@ -4506,24 +4510,43 @@ mod tests {
         assert!(!label.contains("Seen"));
     }
 
-    #[test]
-    fn message_row_failed_state() {
-        let mut m = text_message(10, "oops", true);
-        m.sending_state = SendingState::Failed {
-            error: "Network unavailable".into(),
-            can_retry: true,
-        };
-        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
-        assert!(label.contains("Not sent: Network unavailable, retry available"));
-    }
-
+    /// A message that has not gone says so in place of its delivery state,
+    /// and offers a retry only when TDLib says one can work: the message
+    /// menu offers none otherwise (`actions::can_retry_send`).
     #[test]
     fn pending_and_failed_states_replace_the_delivery_state() {
-        let mut m = text_message(10, "sent this", true);
-        m.sending_state = SendingState::Pending;
-        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
-        assert!(label.ends_with("Sending…"));
-        assert!(!label.contains("seen"));
+        let failed = |error: &str, can_retry| SendingState::Failed {
+            error: error.into(),
+            can_retry,
+        };
+        let reason = "Network unavailable";
+        for (state, said) in [
+            (SendingState::Pending, t!("chats-message-sending")),
+            (
+                failed(reason, true),
+                t!("chats-message-failed-error", error = reason),
+            ),
+            (failed("", true), t!("chats-message-failed")),
+            (
+                failed(reason, false),
+                t!("chats-message-failed-error-no-retry", error = reason),
+            ),
+            (failed("", false), t!("chats-message-failed-no-retry")),
+        ] {
+            let mut m = text_message(10, "sent this", true);
+            m.sending_state = state;
+            let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
+            assert!(label.ends_with(&said), "{label}");
+            assert!(!label.contains(&t!("chats-message-not-seen")), "{label}");
+            assert!(!label.contains(&t!("chats-message-seen")), "{label}");
+        }
+        let final_failure = |error| {
+            let mut m = text_message(10, "sent this", true);
+            m.sending_state = failed(error, false);
+            message_row_label(&m, &MessageRowFacts::default(), NOW)
+        };
+        assert!(!final_failure(reason).contains("retry"));
+        assert!(!final_failure("").contains("retry"));
     }
 
     #[test]

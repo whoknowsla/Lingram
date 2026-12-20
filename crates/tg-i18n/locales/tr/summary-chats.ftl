@@ -44,6 +44,8 @@ chats-message-edited = Düzenlendi
 chats-message-sending = Gönderiliyor…
 chats-message-failed = Gönderilemedi, yeniden denenebilir
 chats-message-failed-error = Gönderilemedi: { $error }, yeniden denenebilir
+chats-message-failed-no-retry = Gönderilemedi
+chats-message-failed-error-no-retry = Gönderilemedi: { $error }
 chats-message-sent = { $when ->
     [today] gönderildi, saat { $time }
     [yesterday] gönderildi, dün saat { $time }

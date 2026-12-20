@@ -234,6 +234,7 @@ shortcuts-comments-hint-key = Bu gönderinin yorumlarını açmak için { $chord
 # harfle başlar.
 shortcuts-failed-send = gönderilmedi, mesaj menüsünden yeniden gönderebilirsiniz
 shortcuts-failed-send-key = gönderilmedi, yeniden denemek için { $chord } kısayoluna basın
+shortcuts-failed-send-no-retry = gönderilmedi
 # Esc bir aramanın penceresinden ana pencereye dönerken söylenir.
 shortcuts-call-still-running = Lingram. Arama kendi penceresinde sürüyor; Alt Tab ile aramaya dönebilirsiniz
 shortcuts-call-still-running-key = Lingram. Arama kendi penceresinde sürüyor; Alt Tab veya { $chord } ile aramaya dönebilirsiniz
