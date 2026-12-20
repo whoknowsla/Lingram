@@ -711,8 +711,24 @@ fn the_scanner_reads_names_and_skips_comments() {
 #[cfg(unix)]
 #[test]
 fn only_crate_sources_are_scanned_wherever_the_checkout_is() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scan/src/checkout");
-    let _ = std::fs::remove_dir_all(&root);
+    // Unique to this run: two test runs at once (two checkouts' worth of
+    // `cargo test`, or a coverage build beside an ordinary one) must not
+    // build their trees in the same place. Removed again even when an
+    // assertion fails.
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let scan = RemoveOnDrop(
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("scan-{}-{nanos}", std::process::id())),
+    );
+    let root = scan.0.join("src/checkout");
     let crates = root.join("crates");
     for dir in ["a/src/nested", "a/tests", "a/benches", "a/examples"] {
         std::fs::create_dir_all(crates.join(dir)).unwrap();
