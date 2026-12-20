@@ -3771,6 +3771,187 @@ mod tests {
 
     const NOW: i64 = 1_700_000_000;
 
+    /// A count of nothing is never said, and any count of something is,
+    /// on a chat row and a topic row alike.
+    #[test]
+    fn a_count_of_zero_is_never_said_and_one_always_is() {
+        let mut row = chat("Group");
+        row.is_marked_as_unread = true;
+        let label = chat_row_label(&row, &ChatRowFacts::default(), NOW);
+        assert!(label.contains(&t!("chats-row-marked-unread")), "{label}");
+        assert!(
+            !label.contains(&t!("chats-row-unread", count = 0)),
+            "{label}"
+        );
+        assert!(
+            !label.contains(&t!("chats-row-mentions", count = 0)),
+            "{label}"
+        );
+        assert!(!label.contains(&t!("chats-row-new-reactions")), "{label}");
+        row.unread_reaction_count = 1;
+        let label = chat_row_label(&row, &ChatRowFacts::default(), NOW);
+        assert!(label.contains(&t!("chats-row-new-reactions")), "{label}");
+
+        let quiet = crate::topic_summary_tests::topic("Help");
+        assert_eq!(topic_row_label(&quiet), "Help");
+        let mut busy = crate::topic_summary_tests::topic("Help");
+        busy.unread_mention_count = 1;
+        busy.unread_reaction_count = 2;
+        busy.unread_poll_vote_count = 3;
+        let label = topic_row_label(&busy);
+        for part in [
+            t!("admin-topic-mentions", count = 1),
+            t!("admin-topic-unread-reactions", count = 2),
+            t!("admin-topic-unread-poll-votes", count = 3),
+        ] {
+            assert!(label.contains(&part), "{label} lacks {part}");
+        }
+
+        let invite = ChatInvite {
+            chat_id: 0,
+            kind: InviteChatKind::Group,
+            title: "Club".into(),
+            description: String::new(),
+            member_count: 0,
+            creates_join_request: false,
+            requires_subscription: false,
+        };
+        assert_eq!(chat_invite_preview(&invite), t!("content-type-group"));
+    }
+
+    /// A time TDLib did not give is no row; a time it gave is.
+    #[test]
+    fn details_say_only_the_times_a_message_has() {
+        let mut m = text_message(1, "hi", false);
+        let has = |m: &Message, label: String| {
+            message_details(m, None, None)
+                .iter()
+                .any(|(name, _)| *name == label)
+        };
+        m.date = 0;
+        m.edit_date = 0;
+        assert!(!has(&m, t!("details-sent")) && !has(&m, t!("details-edited")));
+        m.date = NOW;
+        m.edit_date = NOW + 60;
+        assert!(has(&m, t!("details-sent")) && has(&m, t!("details-edited")));
+    }
+
+    /// A last-seen time is said as one; a presence with no time is said as
+    /// the presence. An auto-delete timer is a row only when one is set.
+    #[test]
+    fn profile_rows_say_a_last_seen_time_and_a_set_timer() {
+        let status = |presence: UserPresence, auto_delete: i64| {
+            let profile = ChatProfile {
+                presence: Some(presence),
+                message_auto_delete_time: auto_delete,
+                ..ChatProfile::bare(0, ChatKind::Private { user_id: 5 }, "Alice".into())
+            };
+            let rows = chat_profile_rows(&profile, NOW);
+            let value = |name: String| {
+                rows.iter()
+                    .find(|row| row.name == name)
+                    .map(|row| row.value.clone())
+            };
+            (
+                value(t!("content-profile-status")),
+                value(t!("content-profile-auto-delete")),
+            )
+        };
+        assert_eq!(
+            status(UserPresence::Offline(NOW - 600), 0),
+            (
+                Some(t!(
+                    "content-last-seen-at",
+                    time = relative_time(NOW - 600, NOW)
+                )),
+                None
+            )
+        );
+        assert_eq!(
+            status(UserPresence::Offline(0), 86_400),
+            (
+                Some(user_presence_label(UserPresence::Offline(0), NOW)),
+                Some(self_destruct_timer_label(86_400))
+            )
+        );
+    }
+
+    #[test]
+    fn a_poll_says_whether_it_is_anonymous_and_counts_only_cast_votes() {
+        use tg_core::types::{Poll, PollKind};
+        let poll = |is_anonymous, total_voter_count| {
+            MessageContent::Poll(Poll {
+                id: 1,
+                question: "Lunch?".into(),
+                options: Vec::new(),
+                total_voter_count,
+                can_see_results: true,
+                is_anonymous,
+                allows_multiple_answers: false,
+                allows_revoting: true,
+                is_closed: false,
+                vote_restriction: String::new(),
+                kind: PollKind::Regular,
+                option_order: Vec::new(),
+            })
+        };
+        assert!(content_summary(&poll(true, 0)).starts_with(&t!("content-anonymous-poll")));
+        assert!(content_summary(&poll(false, 0)).starts_with(&t!("content-poll")));
+        assert!(!content_details(&poll(false, 0)).contains(&t!("content-poll-votes", count = 0)));
+    }
+
+    /// A public chat not yet joined is described as an invite to it is.
+    #[test]
+    fn a_public_chat_not_joined_is_described_by_kind_size_and_about() {
+        let profile = ChatProfile {
+            about: "Daily news".into(),
+            member_count: Some(1_200),
+            ..ChatProfile::bare(
+                -100,
+                ChatKind::Supergroup { is_channel: true },
+                "News".into(),
+            )
+        };
+        let preview = public_chat_join_preview(&profile);
+        assert!(
+            preview.starts_with(&t!("content-type-channel")),
+            "{preview}"
+        );
+        assert!(
+            preview.contains(&member_count_label(1_200, true)),
+            "{preview}"
+        );
+        assert!(preview.contains("Daily news"), "{preview}");
+    }
+
+    #[test]
+    fn the_type_and_permissions_rows_carry_their_answer() {
+        let mut labels: Vec<String> = [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .map(|(channel, public)| chat_type_row_label(channel, public))
+            .collect();
+        assert!(labels.iter().all(|label| !label.is_empty()));
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), 4, "each type is said differently");
+        let permissions = permissions_row_label(3, 14);
+        assert!(
+            permissions.contains('3') && permissions.contains("14"),
+            "{permissions}"
+        );
+    }
+
+    /// A topic's row ends with what its last message says, when it says
+    /// anything.
+    #[test]
+    fn a_topic_row_ends_with_its_last_message() {
+        let mut row = crate::topic_summary_tests::topic("Help");
+        row.last_message = Some(text_message(1, "see the pinned post", false));
+        assert_eq!(topic_row_label(&row), "Help, see the pinned post");
+        row.last_message = Some(text_message(1, "   ", false));
+        assert_eq!(topic_row_label(&row), "Help");
+    }
+
     /// The chat list's short time walks the same steps a phone does, and is
     /// never longer than the date the narration would say.
     #[test]
@@ -3791,6 +3972,18 @@ mod tests {
         let tuesday = tg_core::localtime::midday_of(19_675);
         let two_days_on = tg_core::localtime::midday_of(19_677);
         assert_eq!(chat_row_time(tuesday, two_days_on), "Tue");
+        // And each day of that week, seen from two days on.
+        for (offset, name) in ["Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon"]
+            .into_iter()
+            .enumerate()
+        {
+            let day = 19_675 + offset as i64;
+            let seen = tg_core::localtime::midday_of(day + 2);
+            assert_eq!(
+                chat_row_time(tg_core::localtime::midday_of(day), seen),
+                name
+            );
+        }
         let older = chat_row_time(at(40), NOW);
         assert!(!older.contains("2023"), "same year omits it: {older}");
         let last_year = chat_row_time(at(400), NOW);
