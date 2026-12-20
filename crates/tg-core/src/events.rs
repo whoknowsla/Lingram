@@ -341,6 +341,12 @@ impl EventHub {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// How many subscribers would receive the next event.
+    #[cfg(test)]
+    fn subscriber_count(&self) -> usize {
+        self.subscribers().len()
+    }
+
     pub fn subscribe(&self, filter: EventFilter) -> Subscription {
         let (tx, rx) = mpsc::unbounded_channel();
         let pending = Pending::default();
@@ -560,7 +566,7 @@ mod tests {
         let rx = hub.subscribe(EventFilter::All);
         drop(rx);
         hub.publish(SemanticEvent::ChatUpdated { chat_id: 1 });
-        assert!(hub.subscribers.lock().unwrap().is_empty());
+        assert_eq!(hub.subscriber_count(), 0);
     }
 
     #[test]

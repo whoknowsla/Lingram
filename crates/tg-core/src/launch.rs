@@ -649,12 +649,18 @@ mod tests {
 
     #[test]
     fn scheme_parsing_follows_the_uri_grammar() {
-        assert_eq!(scheme_of("https://x"), Some("https"));
-        assert_eq!(scheme_of("HTTPS://x"), Some("HTTPS"));
-        assert_eq!(scheme_of("view-source:https://x"), Some("view-source"));
-        assert_eq!(scheme_of("1abc:x"), None);
-        assert_eq!(scheme_of("no-colon-here"), None);
-        assert_eq!(scheme_of("path/to:file"), None);
-        assert_eq!(scheme_of(""), None);
+        let open = |uri: &str| UriPolicy::Open(uri.to_owned());
+        assert_eq!(uri_policy("https://x"), open("https://x"));
+        assert_eq!(uri_policy("HTTPS://x"), open("HTTPS://x"));
+        assert_eq!(
+            uri_policy("view-source:https://x"),
+            UriPolicy::Confirm("view-source:https://x".to_owned())
+        );
+        // No scheme: a scheme starts with a letter, and a colon after a
+        // slash is inside a path. These are bare hosts.
+        assert_eq!(uri_policy("1abc:x"), open("https://1abc:x"));
+        assert_eq!(uri_policy("no-colon-here"), open("https://no-colon-here"));
+        assert_eq!(uri_policy("path/to:file"), open("https://path/to:file"));
+        assert_eq!(uri_policy(""), UriPolicy::Confirm("https://".to_owned()));
     }
 }

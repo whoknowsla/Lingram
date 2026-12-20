@@ -1461,13 +1461,14 @@ mod tests {
     fn a_poisoned_lock_is_still_readable() {
         let (store, writer) = StoreWriter::for_test();
         writer.upsert_chat(private_chat(3, 3));
-        let poisoner = std::sync::Arc::clone(&store);
-        let _ = std::thread::spawn(move || {
-            let _guard = poisoner.chats.write().expect("unpoisoned yet");
-            panic!("a reducer closure panicked");
-        })
-        .join();
-        assert!(store.chats.is_poisoned());
+        // The way a reducer closure poisons it: a panic while it holds the
+        // write lock.
+        std::thread::scope(|scope| {
+            let panicked = scope
+                .spawn(|| writer.with_chat_mut(3, |_| panic!("a reducer closure panicked")))
+                .join();
+            assert!(panicked.is_err());
+        });
         assert_eq!(store.chat(3).map(|chat| chat.id), Some(3));
         assert!(writer.with_chat_mut(3, |chat| chat.title = "Bob".into()));
     }

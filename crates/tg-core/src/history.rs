@@ -763,7 +763,7 @@ mod tests {
         let mut w = HistoryWindow::new();
         w.reset_initial(vec![msg(50, noon(2), 5, false)], 0, false, true);
         let delta = w.prepend_older(vec![], true);
-        assert!(w.oldest_loaded);
+        assert!(w.oldest_loaded());
         assert_eq!(delta.prepended, 0);
     }
 
@@ -775,14 +775,14 @@ mod tests {
             .collect();
         w.reset_initial(initial, 0, false, true);
         assert_eq!(w.message_count(), 200);
-        assert!(w.newest_loaded);
+        assert!(w.newest_loaded());
         let older: Vec<Message> = (900..950)
             .map(|i| msg(i, noon(3) + i - 500, 5, false))
             .collect();
         let delta = w.prepend_older(older, false);
         assert_eq!(w.message_count(), 200);
         // Newest end trimmed → flag cleared.
-        assert!(!w.newest_loaded);
+        assert!(!w.newest_loaded());
         assert_eq!(w.first_message_id(), Some(900));
         // Fifty rows went in front even though the length did not change.
         assert_eq!(delta.prepended, 50);
@@ -841,7 +841,7 @@ mod tests {
             .collect();
         let delta = w.append_newer(newer, false);
         assert_eq!(w.message_count(), 200);
-        assert!(!w.oldest_loaded);
+        assert!(!w.oldest_loaded());
         assert_eq!(delta.appended, 50);
 
         // Into an empty window, everything is new.
@@ -855,7 +855,8 @@ mod tests {
         let mut w = HistoryWindow::new();
         w.reset_initial(vec![msg(10, noon(1), 5, false)], 0, true, false);
         assert!(!w.push_live(msg(20, noon(1) + 5, 5, false)));
-        w.newest_loaded = true;
+        // The reader reaches the present: an empty page of newer messages.
+        w.append_newer(Vec::new(), true);
         assert!(w.push_live(msg(20, noon(1) + 5, 5, false)));
         assert_eq!(w.last_message_id(), Some(20));
         // Duplicate rejected.

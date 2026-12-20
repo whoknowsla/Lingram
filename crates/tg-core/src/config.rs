@@ -351,21 +351,13 @@ pub fn data_dir() -> Result<PathBuf, ConfigError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_filled_env_file_parses() {
-        let content = "TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=abcdef\n";
-        assert_eq!(
-            parse_env_file(content),
-            Some(("123".to_owned(), "abcdef".to_owned()))
-        );
-    }
-
     /// The shapes shells and dotenv tools write. Each used to reach TDLib —
     /// or the id parser — with its quotes or comment still attached.
     #[test]
     fn common_env_file_shapes_parse_to_the_bare_values() {
         let pair = || Some(("123".to_owned(), "abcdef".to_owned()));
         for content in [
+            "TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=abcdef\n",
             "TELEGRAM_API_ID=\"123\"\nTELEGRAM_API_HASH='abcdef'\n",
             "export TELEGRAM_API_ID=123\nexport  TELEGRAM_API_HASH=abcdef\n",
             "TELEGRAM_API_ID = 123\nTELEGRAM_API_HASH= abcdef # from my.telegram.org\n",

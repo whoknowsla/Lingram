@@ -629,40 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn header_is_cancelled_before_anything_else() {
-        let context = EscapeContext {
-            has_composer_header: true,
-            focus_in_history: true,
-            jump_origin: Some(7),
-            ..open()
-        };
-        assert_eq!(resolve_escape(context), EscapeAction::CancelHeader);
-    }
-
-    #[test]
-    fn history_unwinds_jump_stack_then_moves_to_composer() {
-        let context = EscapeContext {
-            focus_in_history: true,
-            jump_origin: Some(42),
-            ..open()
-        };
-        assert_eq!(resolve_escape(context), EscapeAction::JumpBack(42));
-
-        let context = EscapeContext {
-            focus_in_history: true,
-            ..open()
-        };
-        assert_eq!(resolve_escape(context), EscapeAction::FocusComposer);
-    }
-
-    /// The reported behavior: after sending, focus is in the composer and a
-    /// single Escape must close the conversation.
-    #[test]
-    fn escape_from_composer_closes_the_conversation() {
-        assert_eq!(resolve_escape(open()), EscapeAction::CloseChat);
-    }
-
-    #[test]
     fn chosen_chats_are_unticked_before_anything_behind_the_list() {
         // With a conversation open and its history selecting too, Escape in
         // the chat list unwinds the list's own mode first.
@@ -724,18 +690,10 @@ mod tests {
         assert_eq!(resolve_escape(context), EscapeAction::ClearSearch);
     }
 
+    /// A selection unwinds before the composer header (the ladder below),
+    /// but the search box still owns Escape while it has focus.
     #[test]
-    fn selection_unwinds_before_the_composer_header() {
-        let context = EscapeContext {
-            selection_active: true,
-            has_composer_header: true,
-            focus_in_history: true,
-            jump_origin: Some(3),
-            ..open()
-        };
-        assert_eq!(resolve_escape(context), EscapeAction::ClearSelection);
-
-        // …but the search box still owns Escape while it has focus.
+    fn the_search_box_owns_escape_over_a_selection() {
         let context = EscapeContext {
             selection_active: true,
             focus_in_search: true,
@@ -763,6 +721,8 @@ mod tests {
         assert_eq!(resolve_escape(context), EscapeAction::JumpBack(1));
         context.jump_origin = None;
         assert_eq!(resolve_escape(context), EscapeAction::FocusComposer);
+        // The reported behaviour: after sending, focus is in the composer
+        // and a single Escape must close the conversation.
         context.focus_in_history = false;
         assert_eq!(resolve_escape(context), EscapeAction::CloseChat);
     }

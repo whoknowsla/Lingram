@@ -1354,7 +1354,6 @@ mod tests {
             cache.get(1, 1).is_some(),
             "evicted by the place it held before"
         );
-        assert_eq!(cache.order.len(), cache.by_id.len());
 
         // Now it is the oldest, and the next one in takes its place.
         cache.insert(test_message(
@@ -1366,9 +1365,18 @@ mod tests {
         assert!(cache.get(1, 1).is_none());
         assert!(cache.get(1, 2).is_some());
 
+        // The same for a removal of several at once: one of them cached
+        // again keeps its turn while two newer ones arrive behind it.
         cache.remove_all(1, &[2, 3, 4]);
-        assert_eq!(cache.order.len(), cache.by_id.len());
         assert!(cache.get(1, 3).is_none());
+        cache.insert(test_message(3, 0, 7, false));
+        for id in [5000, 5001] {
+            cache.insert(test_message(id, 0, 7, false));
+        }
+        assert!(
+            cache.get(1, 3).is_some(),
+            "evicted by the place it held before the removal"
+        );
     }
 
     /// A closed client's messages go with its store: the cache holds whole
@@ -1390,9 +1398,14 @@ mod tests {
 
         forget_mirrors(&writer, &messages);
 
-        let cache = messages.lock_unpoisoned();
+        let mut cache = messages.lock_unpoisoned();
         assert!(cache.get(1, 1).is_none());
-        assert!(cache.order.is_empty());
+        // Nothing of the old cache is left to take a turn from what the next
+        // session caches: a full cache's worth keeps its first message.
+        for id in 1..=MESSAGE_CACHE_CAP as MessageId {
+            cache.insert(test_message(id, 0, 7, false));
+        }
+        assert!(cache.get(1, 1).is_some(), "evicted by a forgotten message");
         assert!(writer.store.chat(1).is_none());
     }
 
@@ -1476,22 +1489,28 @@ mod tests {
         let mut waiting = std::pin::pin!(retry_requested(&bootstrap, first));
         // Polled once, so it is parked on the press the way the reducer is.
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), waiting.as_mut())
-                .await
-                .is_err(),
+            poll_once(waiting.as_mut()).await.is_pending(),
             "it retried before anyone pressed"
         );
         request_database_retry(&bootstrap.retry);
         request_database_retry(&bootstrap.retry);
         assert!(waiting.await, "the press was not heard");
 
+        // `notify_waiters` stores no permit for a waiter that came later,
+        // so one poll settles it.
         let second = std::pin::pin!(bootstrap.retry.notified());
-        let stale = tokio::time::timeout(
-            Duration::from_millis(100),
-            retry_requested(&bootstrap, second),
-        )
-        .await;
-        assert!(stale.is_err(), "a press from before the refusal retried it");
+        let stale = std::pin::pin!(retry_requested(&bootstrap, second));
+        assert!(
+            poll_once(stale).await.is_pending(),
+            "a press from before the refusal retried it"
+        );
+    }
+
+    /// Polls `future` once and gives back what that poll said.
+    async fn poll_once<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+    ) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|context| std::task::Poll::Ready(future.as_mut().poll(context))).await
     }
 
     /// A press the moment the refusal is published is heard: the wait is

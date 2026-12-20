@@ -816,19 +816,25 @@ fn attachment_request(
 }
 
 /// One `sendMessage` per `limit`-sized part of `formatted`, sent as it is —
-/// whether markdown was parsed is the caller's decision, not this one's.
-#[cfg(test)]
+/// whether markdown was parsed is the caller's decision, not this one's —
+/// each with the length of its text in UTF-16 code units, so a send that
+/// stops part-way knows how much of `formatted` is left.
 fn text_message_requests(
     chat_id: ChatId,
     topic: Option<MessageTopic>,
     reply_to: Option<MessageId>,
     formatted: &FormattedText,
     limit: usize,
-) -> Vec<Value> {
+) -> Vec<(Value, usize)> {
     crate::composer::split_formatted_text(formatted, limit)
         .iter()
         .enumerate()
-        .map(|(index, part)| text_message_request(chat_id, topic, reply_to, part, index == 0))
+        .map(|(index, part)| {
+            (
+                text_message_request(chat_id, topic, reply_to, part, index == 0),
+                part.text.encode_utf16().count(),
+            )
+        })
         .collect()
 }
 
@@ -1297,7 +1303,7 @@ mod tests {
         let label = "[a](https://x)";
         let requests = text_message_requests(1, None, None, &FormattedText::plain(label), 4096);
         assert_eq!(requests.len(), 1);
-        let text = &requests[0]["input_message_content"]["text"];
+        let text = &requests[0].0["input_message_content"]["text"];
         assert_eq!(text["text"], label);
         assert_eq!(text["entities"], json!([]));
     }
@@ -1306,9 +1312,11 @@ mod tests {
     fn only_the_first_text_part_carries_the_reply_header() {
         let requests = text_message_requests(1, None, Some(9), &FormattedText::plain("abcdef"), 3);
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["reply_to"]["message_id"], 9);
-        assert!(requests[1].get("reply_to").is_none());
-        assert_eq!(requests[1]["input_message_content"]["clear_draft"], false);
+        assert_eq!(requests[0].0["reply_to"]["message_id"], 9);
+        assert!(requests[1].0.get("reply_to").is_none());
+        assert_eq!(requests[1].0["input_message_content"]["clear_draft"], false);
+        // What is left after each part, should the next one fail.
+        assert_eq!((requests[0].1, requests[1].1), (3, 3));
     }
 
     #[test]
@@ -1608,7 +1616,13 @@ mod tests {
     #[test]
     fn a_media_request_carries_the_filter_and_no_query() {
         // The profile's media list is `searchChatMessages` with a filter —
-        // there is no dedicated TDLib request for shared media.
+        // there is no dedicated TDLib request for shared media. It is that
+        // request in a secret chat too: TDLib splits the two on the *query*,
+        // not on the chat. `searchSecretMessages` says "If empty,
+        // searchChatMessages must be used instead", and `searchChatMessages`
+        // refuses a secret chat only "with a non-empty query". Shared media
+        // is always an empty query, so `Session::chat_media` passes
+        // `secret = false` for every chat.
         let request = chat_message_search_request(
             42,
             None,
@@ -1646,29 +1660,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_media_never_uses_the_secret_search_request() {
-        // TDLib splits these two on the *query*, not on the chat:
-        // `searchSecretMessages` says "If empty, searchChatMessages must be
-        // used instead", and `searchChatMessages` refuses a secret chat only
-        // "with a non-empty query". Shared media is always an empty query,
-        // so `Session::chat_media` passes `secret = false` for every chat and
-        // this is the shape it must produce.
-        let request = chat_message_search_request(
-            -777,
-            None,
-            "",
-            false,
-            None,
-            50,
-            Some(crate::profile::MediaFilter::Video),
-            Default::default(),
-        );
-        assert_eq!(request["@type"], "searchChatMessages");
-        assert_eq!(request["query"], "");
-        assert_eq!(request["filter"]["@type"], "searchMessagesFilterVideo");
-    }
-
-    #[test]
     fn a_narrowed_search_names_its_sender_or_the_pinned_filter() {
         let request = chat_message_search_request(
             42,
@@ -1700,21 +1691,6 @@ mod tests {
         );
         assert_eq!(request["filter"]["@type"], "searchMessagesFilterPinned");
         assert!(request["sender_id"].is_null());
-    }
-
-    #[test]
-    fn an_unfiltered_search_still_sends_a_null_filter() {
-        let request = chat_message_search_request(
-            42,
-            None,
-            "needle",
-            false,
-            None,
-            50,
-            None,
-            Default::default(),
-        );
-        assert!(request["filter"].is_null());
     }
 
     #[test]
@@ -1834,16 +1810,22 @@ mod tests {
             code: 400,
             message: "PHONE_CODE_INVALID".to_owned(),
         };
+        let english = describe_auth_error(&flood);
+        assert_eq!(english, t!("core-auth-error-flood", seconds = 30));
         assert_eq!(
-            describe_auth_error(&flood),
-            "Too many attempts, please wait 30 seconds"
+            describe_auth_error(&wrong),
+            t!("core-auth-error-code-invalid")
         );
         tg_i18n::with_language("tr", || {
             assert_eq!(
                 describe_auth_error(&flood),
-                "Çok fazla deneme yapıldı, lütfen 30 saniye bekleyin"
+                t!("core-auth-error-flood", seconds = 30)
             );
-            assert_eq!(describe_auth_error(&wrong), "Kod yanlış");
+            assert_ne!(describe_auth_error(&flood), english, "still in English");
+            assert_eq!(
+                describe_auth_error(&wrong),
+                t!("core-auth-error-code-invalid")
+            );
         });
     }
 }
