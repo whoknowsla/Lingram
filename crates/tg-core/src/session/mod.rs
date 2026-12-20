@@ -245,6 +245,26 @@ impl Session {
         session
     }
 
+    /// A session whose every request is refused at once, as by a client
+    /// that has closed: for tests of what each operation reports when
+    /// TDLib cannot be reached. No reducer runs; the store stays empty.
+    #[cfg(test)]
+    pub(crate) fn refusing() -> Session {
+        Session {
+            store: Arc::new(Store::default()),
+            hub: EventHub::default(),
+            auth_rx: watch::channel(AuthState::Closed).1,
+            connection_rx: watch::channel(ConnectionState::Connecting).1,
+            protection_rx: watch::channel(StorageProtection::Unknown).1,
+            database_rx: watch::channel(DatabaseState::Opening).1,
+            database_retry: Arc::new(tokio::sync::Notify::new()),
+            handle: TdHandle::refusing(),
+            messages: Arc::new(Mutex::new(MessageCache::default())),
+            download_locks: files::DownloadLocks::default(),
+            logged_out: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Whether this client ever reported `authorizationStateLoggingOut` — the
     /// only positive evidence that the *user* ended this session, as opposed
     /// to the application closing the client. Feeds

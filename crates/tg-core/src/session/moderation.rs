@@ -505,6 +505,29 @@ pub struct ChatAdministrator {
 mod tests {
     use super::*;
 
+    /// A request that never reached Telegram is never reported as
+    /// answered: an administrator told "approved" would not look again.
+    #[test]
+    fn an_unanswered_join_request_is_reported_as_failed() {
+        use crate::join_requests::{JoinRequestAction, JoinRequestOutcome};
+        let session = Session::refusing();
+        for action in [
+            JoinRequestAction::Approve,
+            JoinRequestAction::Decline,
+            JoinRequestAction::DeclineAndBan,
+        ] {
+            let outcome = crate::test_support::block_on(
+                session.answer_join_request(-100, 7, action),
+                std::time::Duration::from_secs(5),
+            )
+            .expect("a refusal answers at once");
+            assert!(
+                matches!(outcome, JoinRequestOutcome::Failed(_)),
+                "{action:?}: {outcome:?}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_status_tdlib_sent_is_read_as_one() {
         assert_eq!(
