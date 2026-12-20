@@ -1308,14 +1308,20 @@ mod tests {
                     let failed = Rc::clone(&failed);
                     move || failed.set(failed.get() + 1)
                 });
-                let settle = |until: std::time::Duration| {
-                    let deadline = std::time::Instant::now() + until;
-                    while std::time::Instant::now() < deadline {
-                        while context.iteration(false) {}
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                // Waits on what is being waited for, with a deadline, so a
+                // loaded machine is slower but never wrong.
+                let settle_until = |unmet: &str, done: &dyn Fn() -> bool| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !done() {
+                        assert!(std::time::Instant::now() < deadline, "{unmet}");
+                        if !context.iteration(false) {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
                     }
                 };
-                settle(std::time::Duration::from_millis(200));
+                settle_until("the recording never started", &|| {
+                    source.current_state() == gst::State::Playing
+                });
 
                 // What a lost device does: the source stops and says why.
                 source.set_locked_state(true);
@@ -1325,12 +1331,11 @@ mod tests {
                         .src(&source)
                         .build(),
                 );
-                settle(std::time::Duration::from_millis(200));
-                assert_eq!(
-                    failed.get(),
-                    1,
-                    "the failure was not reported when it happened"
-                );
+                settle_until("the failure was not reported when it happened", &|| {
+                    failed.get() >= 1
+                });
+                while context.iteration(false) {}
+                assert_eq!(failed.get(), 1, "the failure was reported more than once");
 
                 let started = std::time::Instant::now();
                 let result = recorder.finish();
@@ -1339,6 +1344,7 @@ mod tests {
                     "stopping waited for an end of stream that cannot come"
                 );
                 assert_eq!(result.err(), Some(t!("voice-recording-interrupted")));
+                assert_eq!(failed.get(), 1, "stopping reported the failure again");
             })
             .expect("thread-default test context");
     }
