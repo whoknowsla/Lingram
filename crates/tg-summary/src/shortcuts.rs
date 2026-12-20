@@ -970,6 +970,105 @@ mod tests {
         );
     }
 
+    /// The confirmation before every shortcut is reset, and the urgent
+    /// sentence for a second call, are the catalog's.
+    #[test]
+    fn fixed_sentences_are_the_catalogs() {
+        assert_eq!(
+            shortcuts_reset_all_heading(),
+            t!("shortcuts-reset-all-heading")
+        );
+        assert_eq!(shortcuts_reset_all_body(), t!("shortcuts-reset-all-body"));
+        assert_eq!(call_already_running(), t!("shortcuts-call-already-running"));
+    }
+
+    /// Every key with a name of its own is said by it, never by GDK's
+    /// spelling, and no two keys sound alike in either language: a
+    /// listener told one key must not press another.
+    #[test]
+    fn every_named_key_has_a_name_no_other_key_shares() {
+        let named = [
+            "Return",
+            "Page_Up",
+            "Page_Down",
+            "Home",
+            "End",
+            "Delete",
+            "Left",
+            "Right",
+            "Up",
+            "Down",
+            "Print",
+            "space",
+            "Tab",
+            "Insert",
+            "BackSpace",
+            "Escape",
+            "Menu",
+            "Pause",
+            "comma",
+            "period",
+            "slash",
+            "backslash",
+            "minus",
+            "equal",
+            "plus",
+            "semicolon",
+            "colon",
+            "apostrophe",
+            "quotedbl",
+            "grave",
+            "asciitilde",
+            "bracketleft",
+            "bracketright",
+            "braceleft",
+            "braceright",
+            "parenleft",
+            "parenright",
+            "less",
+            "greater",
+            "question",
+            "exclam",
+            "at",
+            "numbersign",
+            "dollar",
+            "percent",
+            "asciicircum",
+            "ampersand",
+            "asterisk",
+            "underscore",
+            "bar",
+            "i",
+            "ccedilla",
+            "gbreve",
+            "idotless",
+            "odiaeresis",
+            "scedilla",
+            "udiaeresis",
+            "adiaeresis",
+            "ssharp",
+            "eacute",
+            "egrave",
+            "agrave",
+            "ntilde",
+            "aring",
+            "ae",
+            "oslash",
+        ];
+        for language in ["en", "tr"] {
+            tg_i18n::with_language(language, || {
+                let mut heard = std::collections::BTreeMap::new();
+                for key in named {
+                    let name = key_name(key).unwrap_or_else(|| panic!("{key} has no name"));
+                    assert!(!name.is_empty() && !name.contains('_'), "{key}: {name:?}");
+                    if let Some(other) = heard.insert(name.clone(), key) {
+                        panic!("{language}: {key} and {other} are both said {name:?}");
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn a_rows_value_is_its_visible_chord() {
         let defaults = Keymap::default();
