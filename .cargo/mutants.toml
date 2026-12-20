@@ -21,6 +21,10 @@ gitignore = true
 # A mutant that turns a loop endless must time out, not hang the run; the
 # suite's own time is short, so the floor below decides.
 timeout_multiplier = 3.0
+# The same in a build: a loop in a `const fn` that a constant evaluates
+# (`secret::strictly_ascending`) is run by the compiler, and an endless one
+# never finishes building.
+build_timeout_multiplier = 3.0
 
 # Lints that deny would make a mutant fail to build instead of being tested.
 cap_lints = true
