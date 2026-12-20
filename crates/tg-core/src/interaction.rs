@@ -737,6 +737,8 @@ mod tests {
             ConversationHost::from_preference(true),
             ConversationHost::SeparateWindow
         );
+        assert!(ConversationHost::SeparateWindow.is_separate_window());
+        assert!(!ConversationHost::Inline.is_separate_window());
     }
 
     /// The inline host attaches its page on open and detaches it on close, so

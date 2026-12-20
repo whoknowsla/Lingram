@@ -1346,4 +1346,32 @@ mod tests {
         assert!(!registry.set_active(9));
         assert_eq!(registry.active(), 0);
     }
+
+    /// An identity is written, and the registry saved, only when something
+    /// in it changed: the same name, number and account again is no change.
+    #[test]
+    fn an_identity_is_written_only_when_something_in_it_changed() {
+        let dir = temp_dir("identity");
+        let mut registry = Registry::load(&dir);
+        assert!(!registry.get(0).expect("the first slot").is_authorized());
+        assert!(registry.set_identity(0, 4242, "Ada", "+15550100"));
+        assert!(registry.get(0).expect("the first slot").is_authorized());
+        assert!(!registry.set_identity(0, 4242, "Ada", "+15550100"));
+        assert!(registry.set_identity(0, 4243, "Ada", "+15550100"));
+        assert!(registry.set_identity(0, 4243, "Ada L.", "+15550100"));
+        assert!(registry.set_identity(0, 4243, "Ada L.", "+15550101"));
+        assert!(!registry.set_identity(7, 1, "Nobody", ""));
+    }
+
+    #[test]
+    fn a_known_account_becomes_the_active_one_and_stays_so_on_disk() {
+        let dir = temp_dir("switch");
+        let mut registry = Registry::load(&dir);
+        assert!(!registry.is_empty());
+        let second = registry.add().expect("a second slot").id;
+        std::fs::create_dir_all(registry.directory_for(0)).expect("session dir");
+        assert!(registry.set_active(second));
+        assert_eq!(registry.active(), second);
+        assert_eq!(Registry::load(&dir).active(), second);
+    }
 }
