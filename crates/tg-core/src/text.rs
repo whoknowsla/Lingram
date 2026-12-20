@@ -472,6 +472,18 @@ mod tests {
         );
         // Room for one character of stem is still room.
         assert_eq!(truncate_keeping_extension("abcdef.pdf", 5), "a.pdf");
+        // Sixteen characters after the dot are an extension, as TDLib
+        // counts one; seventeen are part of the name, and are cut with it.
+        let sixteen = "b".repeat(16);
+        assert_eq!(
+            truncate_keeping_extension(&format!("{}.{sixteen}", "a".repeat(30)), 20),
+            format!("aaa.{sixteen}")
+        );
+        let seventeen = "b".repeat(17);
+        assert_eq!(
+            truncate_keeping_extension(&format!("{}.{seventeen}", "a".repeat(30)), 20),
+            "a".repeat(20)
+        );
         // A stem cut inside its first wide character is no stem either.
         assert_eq!(truncate_keeping_extension("éé.pdf", 5), "éé.");
         assert_eq!(truncate_keeping_extension("éé.pdf", 4), "éé");
@@ -522,6 +534,9 @@ mod tests {
         );
         // Tags with no flag to spell, or a flag never closed, are hidden text.
         assert_eq!(sanitize_spoken("\u{1F3F4}\u{E0067}\u{E0062}"), "\u{1F3F4}");
+        // So is a cancel tag that closes nothing, and tags before no flag.
+        assert_eq!(sanitize_spoken("\u{1F3F4}\u{E007F}"), "\u{1F3F4}");
+        assert_eq!(sanitize_spoken("a\u{E0067}\u{E0062}\u{E007F}"), "a");
         assert_eq!(sanitize_emoji(scotland), scotland);
     }
 
