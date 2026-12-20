@@ -11,9 +11,9 @@ use adw::prelude::*;
 use gtk::gio;
 use tg_core::mini_app::InvoiceStatus;
 use tg_core::payment::{
-    self, Address, CardInput, InputInvoice, Invoice, OrderInfo, PaymentCredentials, PaymentForm,
-    PaymentFormKind, PaymentProvider, RegularPaymentForm, SavedCredentials, ShippingOption,
-    ValidatedOrderInfo,
+    self, Address, CardInput, InputInvoice, Invoice, OrderInfo, OrderProblem, PaymentCredentials,
+    PaymentForm, PaymentFormKind, PaymentProvider, RegularPaymentForm, SavedCredentials,
+    ShippingOption, ValidatedOrderInfo,
 };
 use tg_core::session::PaymentSubmission;
 use tg_core::types::{ChatId, MessageId};
@@ -777,7 +777,7 @@ async fn collect_order(
     let postal = entry(&t!("payment-order-postal"), invoice.need_shipping_address);
     // Only what this invoice asks for is filled in. A saved phone number in a
     // row nobody sees is a phone number nobody agreed to hand over.
-    if let Some(saved) = saved.map(|saved| requested_order_info(saved, invoice)) {
+    if let Some(saved) = saved.map(|saved| payment::requested_order_info(saved, invoice)) {
         name.set_text(&saved.name);
         phone.set_text(&saved.phone_number);
         email.set_text(&saved.email_address);
@@ -841,7 +841,7 @@ async fn collect_order(
                     postal_code: postal,
                 }),
             };
-            requested_order_info(&entered, &invoice)
+            payment::requested_order_info(&entered, &invoice)
         }
     };
     let order: Rc<dyn Fn() -> OrderInfo> = Rc::new(order);
@@ -855,7 +855,9 @@ async fn collect_order(
                 return;
             };
             let order = order();
-            let message = order_problem(&order, &invoice).unwrap_or_default();
+            let message = payment::order_problem(&order, &invoice)
+                .map(order_problem_text)
+                .unwrap_or_default();
             problem.set_label(&message);
             problem.set_visible(!message.is_empty());
             dialog.set_response_enabled("continue", message.is_empty());
@@ -883,32 +885,6 @@ async fn collect_order(
     choose_shipping(ctx, invoice, validated).await
 }
 
-/// `order` with every field the invoice did not ask for left out.
-///
-/// `validateOrderInfo` sends whatever it is given to the seller's bot. The
-/// rows for fields the invoice does not need are hidden, but a saved order
-/// filled them anyway, so a seller asking only for an address also received
-/// the saved name, phone number and e-mail. This is the one place the form's
-/// contents become the request, and it is cut to the request here.
-fn requested_order_info(order: &OrderInfo, invoice: &Invoice) -> OrderInfo {
-    let wanted = |needed: bool, value: &str| {
-        if needed {
-            value.to_owned()
-        } else {
-            String::new()
-        }
-    };
-    OrderInfo {
-        name: wanted(invoice.need_name, &order.name),
-        phone_number: wanted(invoice.need_phone_number, &order.phone_number),
-        email_address: wanted(invoice.need_email_address, &order.email_address),
-        shipping_address: order
-            .shipping_address
-            .clone()
-            .filter(|_| invoice.need_shipping_address),
-    }
-}
-
 fn entry(title: &str, visible: bool) -> adw::EntryRow {
     adw::EntryRow::builder()
         .title(title)
@@ -927,54 +903,23 @@ fn status_label() -> gtk::Label {
     label
 }
 
-fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<String> {
-    if invoice.need_name && order.name.trim().is_empty() {
-        return Some(t!("payment-order-need-name"));
+/// The sentence the order form shows for `problem`.
+fn order_problem_text(problem: OrderProblem) -> String {
+    match problem {
+        OrderProblem::Name => t!("payment-order-need-name"),
+        OrderProblem::PhoneNumber => t!("payment-order-need-phone"),
+        OrderProblem::EmailAddress => t!("payment-order-need-email"),
+        OrderProblem::Country => t!("payment-order-need-country"),
+        OrderProblem::City => t!("payment-order-need-city"),
+        OrderProblem::Street => t!("payment-order-need-street"),
+        OrderProblem::PostalCode => t!("payment-order-need-postal"),
     }
-    if invoice.need_phone_number && order.phone_number.trim().is_empty() {
-        return Some(t!("payment-order-need-phone"));
-    }
-    if invoice.need_email_address && !plausible_email(&order.email_address) {
-        return Some(t!("payment-order-need-email"));
-    }
-    if let Some(address) = &order.shipping_address {
-        if address.country_code.len() != 2
-            || !address
-                .country_code
-                .bytes()
-                .all(|byte| byte.is_ascii_alphabetic())
-        {
-            return Some(t!("payment-order-need-country"));
-        }
-        if address.city.trim().is_empty() {
-            return Some(t!("payment-order-need-city"));
-        }
-        if address.street_line1.trim().is_empty() {
-            return Some(t!("payment-order-need-street"));
-        }
-        if address.postal_code.trim().is_empty() {
-            return Some(t!("payment-order-need-postal"));
-        }
-    }
-    None
 }
 
 /// Whether `address` is shaped like an e-mail address: something before the
 /// first `@`, and after it a domain with no space and no second `@`. Only
 /// the shape — the seller's bot is the judge of the rest — so that a visibly
 /// broken address (`a@`, `a@ @b`) is named here rather than refused later.
-fn plausible_email(address: &str) -> bool {
-    address
-        .trim()
-        .split_once('@')
-        .is_some_and(|(local, domain)| {
-            !local.is_empty()
-                && !domain.is_empty()
-                && !domain.contains('@')
-                && !domain.chars().any(char::is_whitespace)
-        })
-}
-
 /// The shipping step of `collect_order`, with its meaning of `Ok(None)`.
 async fn choose_shipping(
     ctx: &Rc<Ctx>,
@@ -1488,105 +1433,5 @@ mod tests {
                 "Tutar: 50 Telegram Yıldızı."
             );
         });
-    }
-
-    fn invoice_needing(name: bool, phone: bool, email: bool, address: bool) -> Invoice {
-        Invoice {
-            currency: "USD".into(),
-            price_parts: Vec::new(),
-            subscription_period: 0,
-            max_tip_amount: 0,
-            suggested_tip_amounts: Vec::new(),
-            recurring_terms_url: String::new(),
-            terms_url: String::new(),
-            is_test: false,
-            need_name: name,
-            need_phone_number: phone,
-            need_email_address: email,
-            need_shipping_address: address,
-            is_flexible: false,
-        }
-    }
-
-    #[test]
-    fn a_seller_receives_only_the_fields_its_invoice_asks_for() {
-        let saved = OrderInfo {
-            name: "Ayşe".into(),
-            phone_number: "+90 555 000 00 00".into(),
-            email_address: "ayse@example.com".into(),
-            shipping_address: Some(Address {
-                country_code: "TR".into(),
-                city: "İzmir".into(),
-                street_line1: "Kordon 1".into(),
-                postal_code: "35000".into(),
-                ..Address::default()
-            }),
-        };
-        // An address-only invoice: the saved phone and e-mail stay here.
-        let sent = requested_order_info(&saved, &invoice_needing(false, false, false, true));
-        assert_eq!(
-            sent,
-            OrderInfo {
-                shipping_address: saved.shipping_address.clone(),
-                ..OrderInfo::default()
-            }
-        );
-        // And the other way round: no address goes to a seller that asked
-        // for a phone number.
-        let sent = requested_order_info(&saved, &invoice_needing(false, true, false, false));
-        assert_eq!(sent.phone_number, saved.phone_number);
-        assert!(sent.name.is_empty() && sent.email_address.is_empty());
-        assert_eq!(sent.shipping_address, None);
-    }
-
-    #[test]
-    fn required_order_fields_report_the_first_spoken_problem() {
-        let invoice = Invoice {
-            currency: "USD".into(),
-            price_parts: Vec::new(),
-            subscription_period: 0,
-            max_tip_amount: 0,
-            suggested_tip_amounts: Vec::new(),
-            recurring_terms_url: String::new(),
-            terms_url: String::new(),
-            is_test: false,
-            need_name: true,
-            need_phone_number: true,
-            need_email_address: true,
-            need_shipping_address: false,
-            is_flexible: false,
-        };
-        assert_eq!(
-            order_problem(&OrderInfo::default(), &invoice).as_deref(),
-            Some("Enter your name")
-        );
-    }
-
-    #[test]
-    fn an_e_mail_address_needs_a_local_part_and_a_domain() {
-        let invoice = invoice_needing(false, false, true, false);
-        let problem = |email: &str| {
-            order_problem(
-                &OrderInfo {
-                    email_address: email.into(),
-                    ..OrderInfo::default()
-                },
-                &invoice,
-            )
-        };
-        for broken in [
-            "",
-            "ayse",
-            "@example.com",
-            "ayse@",
-            "a@ @b",
-            "a@b@c",
-            "  @ ",
-        ] {
-            assert!(problem(broken).is_some(), "{broken:?} was accepted");
-        }
-        for fine in ["ayse@example.com", " ayse@example.com ", "a@b"] {
-            assert_eq!(problem(fine), None, "{fine:?} was refused");
-        }
     }
 }

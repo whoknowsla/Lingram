@@ -174,6 +174,91 @@ impl Invoice {
     }
 }
 
+/// What an order still lacks before it may go to the seller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderProblem {
+    Name,
+    PhoneNumber,
+    EmailAddress,
+    Country,
+    City,
+    Street,
+    PostalCode,
+}
+
+/// `order` with every field the invoice did not ask for left out.
+///
+/// `validateOrderInfo` sends whatever it is given to the seller's bot. The
+/// rows for fields the invoice does not need are hidden, but a saved order
+/// filled them anyway, so a seller asking only for an address also received
+/// the saved name, phone number and e-mail. This is the one place the form's
+/// contents become the request, and it is cut to the request here.
+pub fn requested_order_info(order: &OrderInfo, invoice: &Invoice) -> OrderInfo {
+    let wanted = |needed: bool, value: &str| {
+        if needed {
+            value.to_owned()
+        } else {
+            String::new()
+        }
+    };
+    OrderInfo {
+        name: wanted(invoice.need_name, &order.name),
+        phone_number: wanted(invoice.need_phone_number, &order.phone_number),
+        email_address: wanted(invoice.need_email_address, &order.email_address),
+        shipping_address: order
+            .shipping_address
+            .clone()
+            .filter(|_| invoice.need_shipping_address),
+    }
+}
+
+/// The first thing `invoice` asks for that `order` lacks, in the order the
+/// form asks for them: the form names it and keeps its Continue button
+/// disabled until there is none.
+pub fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<OrderProblem> {
+    if invoice.need_name && order.name.trim().is_empty() {
+        return Some(OrderProblem::Name);
+    }
+    if invoice.need_phone_number && order.phone_number.trim().is_empty() {
+        return Some(OrderProblem::PhoneNumber);
+    }
+    if invoice.need_email_address && !plausible_email(&order.email_address) {
+        return Some(OrderProblem::EmailAddress);
+    }
+    if let Some(address) = &order.shipping_address {
+        if address.country_code.len() != 2
+            || !address
+                .country_code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic())
+        {
+            return Some(OrderProblem::Country);
+        }
+        if address.city.trim().is_empty() {
+            return Some(OrderProblem::City);
+        }
+        if address.street_line1.trim().is_empty() {
+            return Some(OrderProblem::Street);
+        }
+        if address.postal_code.trim().is_empty() {
+            return Some(OrderProblem::PostalCode);
+        }
+    }
+    None
+}
+
+fn plausible_email(address: &str) -> bool {
+    address
+        .trim()
+        .split_once('@')
+        .is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && !domain.chars().any(char::is_whitespace)
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaymentProvider {
     Stripe {
@@ -1528,5 +1613,91 @@ mod tests {
             PaymentError::Card(CardProblem::Number).to_string(),
             "Enter a valid card number"
         );
+    }
+
+    fn invoice_needing(name: bool, phone: bool, email: bool, address: bool) -> Invoice {
+        Invoice {
+            currency: "USD".into(),
+            price_parts: Vec::new(),
+            subscription_period: 0,
+            max_tip_amount: 0,
+            suggested_tip_amounts: Vec::new(),
+            recurring_terms_url: String::new(),
+            terms_url: String::new(),
+            is_test: false,
+            need_name: name,
+            need_phone_number: phone,
+            need_email_address: email,
+            need_shipping_address: address,
+            is_flexible: false,
+        }
+    }
+
+    #[test]
+    fn a_seller_receives_only_the_fields_its_invoice_asks_for() {
+        let saved = OrderInfo {
+            name: "Ayşe".into(),
+            phone_number: "+90 555 000 00 00".into(),
+            email_address: "ayse@example.com".into(),
+            shipping_address: Some(Address {
+                country_code: "TR".into(),
+                city: "İzmir".into(),
+                street_line1: "Kordon 1".into(),
+                postal_code: "35000".into(),
+                ..Address::default()
+            }),
+        };
+        // An address-only invoice: the saved phone and e-mail stay here.
+        let sent = requested_order_info(&saved, &invoice_needing(false, false, false, true));
+        assert_eq!(
+            sent,
+            OrderInfo {
+                shipping_address: saved.shipping_address.clone(),
+                ..OrderInfo::default()
+            }
+        );
+        // And the other way round: no address goes to a seller that asked
+        // for a phone number.
+        let sent = requested_order_info(&saved, &invoice_needing(false, true, false, false));
+        assert_eq!(sent.phone_number, saved.phone_number);
+        assert!(sent.name.is_empty() && sent.email_address.is_empty());
+        assert_eq!(sent.shipping_address, None);
+    }
+
+    #[test]
+    fn required_order_fields_report_the_first_spoken_problem() {
+        let invoice = invoice_needing(true, true, true, false);
+        assert_eq!(
+            order_problem(&OrderInfo::default(), &invoice),
+            Some(OrderProblem::Name)
+        );
+    }
+
+    #[test]
+    fn an_e_mail_address_needs_a_local_part_and_a_domain() {
+        let invoice = invoice_needing(false, false, true, false);
+        let problem = |email: &str| {
+            order_problem(
+                &OrderInfo {
+                    email_address: email.into(),
+                    ..OrderInfo::default()
+                },
+                &invoice,
+            )
+        };
+        for broken in [
+            "",
+            "ayse",
+            "@example.com",
+            "ayse@",
+            "a@ @b",
+            "a@b@c",
+            "  @ ",
+        ] {
+            assert!(problem(broken).is_some(), "{broken:?} was accepted");
+        }
+        for fine in ["ayse@example.com", " ayse@example.com ", "a@b"] {
+            assert_eq!(problem(fine), None, "{fine:?} was refused");
+        }
     }
 }
