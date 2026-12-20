@@ -380,6 +380,40 @@ impl EventHub {
 mod tests {
     use super::*;
 
+    /// A forum's topic list wakes for its own chat's topics and the chat
+    /// itself, and for nothing else; the folder list only for folders.
+    #[test]
+    fn topic_and_folder_lists_take_only_their_own_events() {
+        let hub = EventHub::default();
+        let mut topics = hub.subscribe(EventFilter::Topics(5));
+        let mut folders = hub.subscribe(EventFilter::ChatFolders);
+        let mut everything = hub.subscribe(EventFilter::All);
+        let published = [
+            SemanticEvent::TopicUpdated {
+                chat_id: 5,
+                topic_id: 1,
+            },
+            SemanticEvent::ChatUpdated { chat_id: 5 },
+            SemanticEvent::TopicUpdated {
+                chat_id: 6,
+                topic_id: 1,
+            },
+            SemanticEvent::HistoryChanged {
+                chat_id: 5,
+                change: HistoryChange::NewMessage(1),
+            },
+            SemanticEvent::ChatFoldersChanged,
+        ];
+        for event in published.clone() {
+            hub.publish(event);
+        }
+        let drain =
+            |rx: &mut Subscription| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(drain(&mut topics), published[..2]);
+        assert_eq!(drain(&mut folders), [SemanticEvent::ChatFoldersChanged]);
+        assert_eq!(drain(&mut everything), published);
+    }
+
     #[test]
     fn filter_routing() {
         let hub = EventHub::default();

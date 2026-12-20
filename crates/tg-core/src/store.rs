@@ -1363,6 +1363,135 @@ mod tests {
 
     /// A call consumer's cursor is a sequence number; restarting the count
     /// would hide every packet until it passed the old cursor again.
+    /// A closed account's data must not still be answered for: after a
+    /// clear every mirror reads as it did before anything arrived. Only the
+    /// signaling sequence keeps counting (the test after this one).
+    #[test]
+    fn a_closed_session_forgets_every_mirror() {
+        use crate::types::{
+            BasicGroup, Call, ChatActionKind, ChatPosition, GroupCall, GroupCallParticipant,
+            MessageSender, NotificationGroupKind, NotificationItem, NotificationKey, Supergroup,
+        };
+        let (store, writer) = StoreWriter::for_test();
+        writer.upsert_chat(chat_with_person_3("Alice", serde_json::Value::Null));
+        writer.set_position(
+            7,
+            &ChatPosition::parse(&serde_json::json!({
+                "list": {"@type": "chatListMain"}, "order": "10", "is_pinned": false,
+            })),
+        );
+        writer.upsert_user(crate::types::test_user(3, "Alice", ""));
+        writer.set_refuses_voice_notes(3, true);
+        writer.set_scope_muted(NotificationScope::Channel, true);
+        writer.upsert_supergroup(Supergroup::parse(&serde_json::json!({"id": 11})));
+        writer.upsert_basic_group(BasicGroup::parse(&serde_json::json!({"id": 12})));
+        writer.upsert_secret_chat(secret(9));
+        writer.set_chat_action(7, MessageSender::User(3), Some(ChatActionKind::Typing));
+        writer.upsert_file(crate::types::FileRef {
+            id: 13,
+            ..Default::default()
+        });
+        writer.upsert_call(Call::parse(&serde_json::json!({
+            "id": 14, "user_id": 3, "state": {"@type": "callStateReady"},
+        })));
+        writer.push_call_signal(14, vec![1]);
+        writer.upsert_group_call(GroupCall::parse(&serde_json::json!({"id": 15})));
+        writer.set_group_call_participants(
+            15,
+            GroupCallParticipant::parse(&serde_json::json!({
+                "participant_id": {"@type": "messageSenderUser", "user_id": 3}, "order": "1",
+            }))
+            .into_iter()
+            .collect(),
+        );
+        writer.set_notification_group(16, 7, NotificationGroupKind::Messages);
+        let key = NotificationKey {
+            group_id: 16,
+            id: 1,
+        };
+        writer.upsert_notification(NotificationItem::parse(
+            16,
+            7,
+            NotificationGroupKind::Messages,
+            &serde_json::json!({"id": 1, "type": {"@type": "notificationTypeNewSecretChat"}}),
+        ));
+        writer.finish_notification_sync();
+        writer.set_option("my_id", &serde_json::json!({"value": "777"}));
+        writer.set_option("message_text_length_max", &serde_json::json!({"value": 99}));
+        writer.set_chat_folders(Vec::new());
+        // Everything above is there to be forgotten.
+        assert!(store.chat(7).is_some() && store.call_signals_after(14, 0).len() == 1);
+        assert!(store.notification(key).is_some() && store.my_id() == 777);
+        assert_eq!(store.chats_with_peer(3), [7]);
+        assert!(writer.notification_group(16).is_some());
+
+        writer.clear();
+
+        assert!(store.chat(7).is_none());
+        assert!(store.chats_with_peer(3).is_empty());
+        assert!(writer.notification_group(16).is_none());
+        assert!(store.with_chat_list(ChatListKey::Main, |list| list.range(0, 10).is_empty()));
+        assert!(store.user(3).is_none());
+        assert!(!store.scope_is_muted(NotificationScope::Channel));
+        assert!(store.supergroup(11).is_none());
+        assert!(store.basic_group(12).is_none());
+        assert!(store.secret_chat(9).is_none());
+        assert!(store.chat_actions(7).is_empty());
+        assert!(store.file(13).is_none());
+        assert!(store.call(14).is_none() && store.calls().is_empty());
+        assert!(store.call_signals_after(14, 0).is_empty());
+        assert!(store.group_call(15).is_none());
+        assert!(store.group_call_participants(15).is_empty());
+        assert!(store.notification(key).is_none() && store.notifications().is_empty());
+        assert!(!store.notifications_synchronized());
+        assert_eq!(store.my_id(), 0);
+        assert_eq!(store.message_text_length_max(), 4096);
+        assert_eq!(store.chat_folders(), None);
+        // The person's refusal went too: the same chat, back, records again.
+        writer.upsert_chat(chat_with_person_3("Alice", serde_json::Value::Null));
+        assert!(store.send_rights(7).voice);
+    }
+
+    /// `my_id` is an int64, which TDLib writes as a JSON string; the limits
+    /// have their documented defaults until a positive value arrives.
+    #[test]
+    fn options_are_read_from_tdlibs_shapes_and_limits_keep_their_defaults() {
+        let (store, writer) = StoreWriter::for_test();
+        assert_eq!(store.message_text_length_max(), 4096);
+        assert_eq!(store.poll_answer_count_max(), crate::poll::MAX_OPTIONS);
+        assert_eq!(store.message_caption_length_max(), 1024);
+        writer.set_option(
+            "my_id",
+            &serde_json::json!({"@type": "optionValueInteger", "value": "777000123"}),
+        );
+        assert_eq!(store.my_id(), 777_000_123);
+        for name in [
+            "message_text_length_max",
+            "poll_answer_count_max",
+            "message_caption_length_max",
+        ] {
+            writer.set_option(
+                name,
+                &serde_json::json!({"@type": "optionValueInteger", "value": 0}),
+            );
+        }
+        assert_eq!(store.message_text_length_max(), 4096);
+        assert_eq!(store.poll_answer_count_max(), crate::poll::MAX_OPTIONS);
+        assert_eq!(store.message_caption_length_max(), 1024);
+        writer.set_option(
+            "message_text_length_max",
+            &serde_json::json!({"value": "5000"}),
+        );
+        writer.set_option("poll_answer_count_max", &serde_json::json!({"value": 12}));
+        writer.set_option(
+            "message_caption_length_max",
+            &serde_json::json!({"value": 2048}),
+        );
+        assert_eq!(store.message_text_length_max(), 5000);
+        assert_eq!(store.poll_answer_count_max(), 12);
+        assert_eq!(store.message_caption_length_max(), 2048);
+    }
+
     #[test]
     fn the_signaling_sequence_keeps_counting_across_a_clear() {
         let (store, writer) = StoreWriter::for_test();
