@@ -763,6 +763,47 @@ mod tests {
         assert!(err.is_not_found());
     }
 
+    /// Only TDLib's 404 means "not found": a caller that treats any other
+    /// refusal as absence would hide the real error.
+    #[test]
+    fn only_a_404_is_not_found() {
+        let refusal = |code| TdError::Api {
+            code,
+            message: "refused".into(),
+        };
+        assert!(refusal(404).is_not_found());
+        assert!(!refusal(400).is_not_found());
+        assert!(!refusal(406).is_not_found());
+        assert!(!TdError::ClientClosed.is_not_found());
+    }
+
+    /// Every string a secret request holds, however deeply nested, is
+    /// overwritten before the request is dropped; only the field names,
+    /// which are compile-time constants, are left.
+    #[test]
+    fn every_string_in_a_secret_request_is_wiped() {
+        let mut request = json!({
+            "@type": "sendPaymentForm",
+            "credentials": {
+                "@type": "inputCredentialsNew",
+                "data": "{\"number\":\"4242424242424242\"}",
+                "allow_save": false,
+            },
+            "codes": ["123456", {"recovery": "hunter2"}],
+            "order_info_id": 7,
+        });
+        zeroize_strings(&mut request);
+        assert_eq!(
+            request,
+            json!({
+                "@type": "",
+                "credentials": {"@type": "", "data": "", "allow_save": false},
+                "codes": ["", {"recovery": ""}],
+                "order_info_id": 7,
+            })
+        );
+    }
+
     /// A runtime with no receive thread, so nothing here reaches TDLib.
     fn detached_runtime() -> TdRuntime {
         TdRuntime {
@@ -844,6 +885,40 @@ mod tests {
         // The request it will never answer resolves now, not at shutdown.
         assert!(matches!(orphaned.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(unrelated.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// Any other authorization state is an ordinary update: the client
+    /// stays registered and keeps its waiting requests.
+    #[test]
+    fn only_the_closed_state_forgets_a_client() {
+        let runtime = detached_runtime();
+        let (route_tx, mut updates) = mpsc::unbounded_channel();
+        runtime.inner.sessions.lock().unwrap().insert(7, route_tx);
+        let mut waiting_request = waiting(&runtime, 1, 7);
+
+        deliver(
+            &runtime.inner,
+            json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateReady"},
+                "@client_id": 7,
+            }),
+        );
+        deliver(
+            &runtime.inner,
+            json!({"@type": "updateOption", "name": "version", "@client_id": 7}),
+        );
+
+        assert_eq!(
+            updates.try_recv().unwrap()["@type"],
+            "updateAuthorizationState"
+        );
+        assert_eq!(updates.try_recv().unwrap()["@type"], "updateOption");
+        assert!(matches!(
+            waiting_request.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(runtime.inner.sessions.lock().unwrap().contains_key(&7));
     }
 
     #[test]

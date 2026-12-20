@@ -2,14 +2,13 @@
 //! binary: `RUNTIME` is a process-wide `OnceLock` that never starts again,
 //! so any other test here would find it already shut down.
 
-use std::sync::mpsc;
+mod common;
+
 use std::time::Duration;
 
+use common::within;
 use serde_json::json;
 use td_client::{TdError, TdRuntime};
-
-/// Far beyond the half-second `td_receive` timeout the join waits out.
-const PATIENCE: Duration = Duration::from_secs(30);
 
 #[test]
 fn process_global_receive_thread_can_be_joined() {
@@ -53,27 +52,6 @@ fn process_global_receive_thread_can_be_joined() {
         matches!(outcome, Err(TdError::ClientClosed)),
         "expected ClientClosed, got {outcome:?}"
     );
-}
-
-/// Runs `work` on a helper thread and fails the test, rather than hanging
-/// it, when `work` has not finished in time. A panic in `work` fails the
-/// test as that panic, not as the closed channel it leaves behind.
-fn within<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    match rx.recv_timeout(PATIENCE) {
-        Ok(value) => value,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            panic!("expected: {what}; instead: still running after {PATIENCE:?}")
-        }
-        // The sender is gone unsent only when `work` unwound.
-        Err(mpsc::RecvTimeoutError::Disconnected) => match worker.join() {
-            Err(panic) => std::panic::resume_unwind(panic),
-            Ok(()) => panic!("expected: {what}; instead: no result"),
-        },
-    }
 }
 
 /// The names of this process's threads, or `None` while one of them cannot
