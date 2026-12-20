@@ -53,6 +53,9 @@ pub mod session;
 pub mod settings;
 pub mod shortcuts;
 pub mod store;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 pub mod text;
 pub mod topics;
 pub mod types;

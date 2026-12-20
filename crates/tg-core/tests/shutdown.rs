@@ -8,42 +8,16 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long any one wait here may take before it is a failure rather than
 /// a hang that stalls CI.
 const WAIT: Duration = Duration::from_secs(30);
 
-/// Polls a future to completion on this thread, without a runtime: what is
-/// being awaited is a task handle of a runtime that may no longer exist.
-/// Bounded like every other wait in this test — nothing is left that is
-/// sure to wake this thread if that handle never completes — so `None`
-/// means the future was still pending at the deadline.
-fn block_on<F: std::future::Future>(future: F, within: Duration) -> Option<F::Output> {
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let deadline = Instant::now() + within;
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return Some(value);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        std::thread::park_timeout(left);
-    }
-}
+/// What is awaited here is a task handle of a runtime that may no longer
+/// exist, so it is polled on this thread, bounded: `None` means it was
+/// still pending at the deadline.
+use tg_core::test_support::block_on;
 
 /// Sets its flag when the task holding it is dropped — which `Runtime::drop`
 /// does for every task still outstanding before it joins the workers.
