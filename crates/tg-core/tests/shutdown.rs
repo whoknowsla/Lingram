@@ -20,17 +20,33 @@ const WAIT: Duration = Duration::from_secs(30);
 use tg_core::test_support::block_on;
 
 /// Sets its flag when the task holding it is dropped — which `Runtime::drop`
-/// does for every task still outstanding before it joins the workers.
-struct DroppedWith(Arc<AtomicBool>);
+/// does for every task still outstanding before it joins the workers — and
+/// records whether TDLib's runtime had stopped by then.
+struct DroppedWith {
+    dropped: Arc<AtomicBool>,
+    tdlib_stopped_first: Arc<AtomicBool>,
+}
 
 impl Drop for DroppedWith {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        // A runtime that has stopped hands out no client: the update
+        // channel is closed at once. One still running opens a route that
+        // simply has nothing on it yet.
+        let (_, mut updates) = td_client::TdRuntime::global().create_client();
+        let stopped = matches!(
+            updates.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        );
+        self.tdlib_stopped_first.store(stopped, Ordering::SeqCst);
+        self.dropped.store(true, Ordering::SeqCst);
     }
 }
 
 #[test]
 fn process_global_async_workers_can_be_joined() {
+    // Both process-wide runtimes exist, as in the application, so the order
+    // they are stopped in can be seen (invariant 32).
+    let _ = td_client::TdRuntime::global();
     let task = tg_core::runtime().spawn(async { 42 });
     assert_eq!(tg_core::runtime().block_on(task).expect("worker task"), 42);
 
@@ -38,7 +54,11 @@ fn process_global_async_workers_can_be_joined() {
     // teardown ends it. It says when a worker has started it, so what is
     // torn down below is a task a worker is running, not one still queued.
     let dropped = Arc::new(AtomicBool::new(false));
-    let guard = DroppedWith(Arc::clone(&dropped));
+    let tdlib_stopped_first = Arc::new(AtomicBool::new(false));
+    let guard = DroppedWith {
+        dropped: Arc::clone(&dropped),
+        tdlib_stopped_first: Arc::clone(&tdlib_stopped_first),
+    };
     let (started_tx, started_rx) = mpsc::channel();
     tg_core::runtime().spawn(async move {
         let _guard = guard;
@@ -71,6 +91,12 @@ fn process_global_async_workers_can_be_joined() {
     assert!(
         dropped.load(Ordering::SeqCst),
         "an outstanding task outlived the shutdown: the workers were not joined"
+    );
+    // TDLib first, then the workers: a task torn down with the runtime must
+    // find no TDLib to start a client on.
+    assert!(
+        tdlib_stopped_first.load(Ordering::SeqCst),
+        "the async workers stopped while TDLib still took new clients"
     );
     // The runtime is gone for good, not quietly made again: work handed to
     // it now is cancelled rather than run.
