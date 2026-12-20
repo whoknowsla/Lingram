@@ -311,7 +311,9 @@ Shared widget and accessibility infrastructure:
 - `scripts/release.sh`: cuts a release with one command, or starts a dry
   run (see [cutting a release](ci-and-releases.md#cutting-a-release)).
 - `scripts/release-latest.py`: whether a version becomes the latest release.
-- `scripts/test_release_tools.py`: tests of the two Python release tools.
+- `scripts/test_release_tools.py`: tests of the two Python release tools: the
+  version order, `version.py check`, `bump` and `date`, and which release is
+  the latest.
 - `scripts/assemble-release.sh`: the release archive, from the binary, TDLib
   and NTgCalls (see [the archive](ci-and-releases.md#the-archive)).
 - `scripts/build-packages.sh`: the deb and the rpm, from the archive.
