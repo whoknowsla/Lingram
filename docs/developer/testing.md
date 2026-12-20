@@ -16,6 +16,9 @@ data centre, and what no automated test can prove.
   the narrations in `tg-summary`, the TDLib routing in `td-client`, and the
   helpers in `tg-gtk` that can be tested without a display.
 - **Integration tests** are in `crates/*/tests/`:
+  - `crates/td-client/tests/clients.rs`: real TDLib clients, before any
+    parameters are set and so with no network, are answered in the order
+    asked and closed at shutdown.
   - `crates/td-client/tests/shutdown.rs`: the TDLib receive thread can be
     joined.
   - `crates/tg-core/tests/shutdown.rs` and
@@ -25,15 +28,29 @@ data centre, and what no automated test can prove.
     the catalog checks described in
     [localization](localization.md#what-the-tests-enforce).
 
-Each shutdown test is the only test in its binary, and must stay so: the
-TDLib runtime and the tg-core runtime are process-wide and never start again
-after shutdown, and Cargo runs the tests of one binary in parallel, so a
-second test there would fail at random.
+Each shutdown test, and `clients.rs`, which shuts the runtime down at its
+end, is the only test in its binary, and must stay so: the TDLib runtime and
+the tg-core runtime are process-wide and never start again after shutdown,
+and Cargo runs the tests of one binary in parallel, so a second test there
+would fail at random. The td-client integration tests share their deadline
+helper through `crates/td-client/tests/common/mod.rs`.
 
-Tests that need private scratch files use `tg_core::private_files::Scratch`,
-an owner-only directory with a random name that is removed when dropped.
-Other crates' tests get it through `tg-core`'s `test-support` feature, which
-`tg-gtk` enables only as a dev-dependency.
+Shared test helpers live in one place per crate rather than being copied
+into each test module:
+
+- `tg-core`'s `test-support` feature, which `tg-gtk` and `tg-summary`
+  enable only as a dev-dependency, and which `tg-core` enables for its own
+  integration tests through a dev-dependency on itself. It provides
+  `tg_core::private_files::Scratch`, an owner-only directory with a random
+  name that is removed when dropped; the constructors `types::test_user`,
+  `types::test_chat` and `types::test_message`, which set every field a
+  test does not name to its default; and `test_support::block_on`, which
+  runs a future to completion or gives up at a deadline. Inside
+  `tg-core`, `StoreWriter::for_test` gives a store and its writer.
+- `crates/tg-gtk/src/test_support.rs`: `pump_until`, which runs a main
+  context until a condition holds or a deadline passes, and
+  `with_private_context`, which runs a test on a main context of its own,
+  so it never needs the process-default one `gtk::init` holds.
 
 ## Isolation rules
 
