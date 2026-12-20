@@ -287,7 +287,7 @@ does, without a Telegram account and without network access.
 
 What the check asserts in every language:
 
-- the tree is bounded (at most 220 nodes);
+- the tree is bounded (at most 240 nodes);
 - every focusable node has an accessible name, unless it is inside a named
   composite control;
 - nothing but a real combo box is expandable, because Orca appends

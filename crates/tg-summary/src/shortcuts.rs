@@ -758,6 +758,10 @@ mod tests {
             Some("Edit and Forward have no shortcut now")
         );
         assert_eq!(
+            shortcut_taken_from(&[Command::Reply, Command::Edit, Command::Forward]).as_deref(),
+            Some("Reply, Edit and Forward have no shortcut now")
+        );
+        assert_eq!(
             shortcut_restored(Command::Reply, &[Command::Forward]),
             "Reply is back to R. Forward has no shortcut now."
         );
@@ -831,68 +835,81 @@ mod tests {
         });
     }
 
-    /// The English sentences, whole: every word, space and stop as they were
-    /// before the wording moved into the catalog.
+    /// Each button's description names the key its command has, and with
+    /// none says only how else it opens, rather than naming a key that does
+    /// nothing.
     #[test]
-    fn the_english_sentences_are_unchanged() {
+    fn button_descriptions_name_the_key_their_command_has() {
         let defaults = Keymap::default();
+        let key = |command: Command| chord_spoken(defaults.chord(command).expect("a default"));
+        type Describe = fn(&Keymap) -> String;
+        type WithKey = fn(String) -> String;
+        let descriptions: [(Command, Describe, WithKey, String); 3] = [
+            (
+                Command::EmojiPicker,
+                emoji_button_description,
+                |chord| t!("shortcuts-emoji-description-key", chord = chord),
+                t!("shortcuts-emoji-description"),
+            ),
+            (
+                Command::Attach,
+                attach_button_description,
+                |chord| t!("shortcuts-attach-description-key", chord = chord),
+                t!("shortcuts-attach-description"),
+            ),
+            (
+                Command::MuteParticipant,
+                participants_description,
+                |chord| t!("shortcuts-participants-description-key", chord = chord),
+                t!("shortcuts-participants-description"),
+            ),
+        ];
+        for (command, describe, with_key, without_key) in descriptions {
+            assert_eq!(describe(&defaults), with_key(key(command)), "{command:?}");
+            // Its key given to another command takes it away from this one.
+            let mut overrides = Overrides::default();
+            let taker = [Command::SaveFile, Command::Forward, Command::MuteMicrophone]
+                .into_iter()
+                .find(|taker| {
+                    overrides.assign(*taker, defaults.chord(command).expect("a default").clone())
+                        == Some(vec![command])
+                })
+                .expect("a command that can take the key");
+            let without = Keymap::new(&overrides);
+            assert_eq!(
+                without.chord(command),
+                None,
+                "{command:?} kept it from {taker:?}"
+            );
+            assert_eq!(describe(&without), without_key, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn resetting_every_shortcut_says_whether_anything_changed() {
         assert_eq!(
-            shortcut_capture_prompt(Command::SearchChats),
-            "Waiting for a new shortcut for Search chats. It needs Control or Alt, or a \
-             function key. Enter now restores the default, Control K; Escape cancels."
-        );
-        assert_eq!(
-            shortcut_capture_prompt(Command::Reply),
-            "Waiting for a new shortcut for Reply. Enter now restores the default, R; Escape \
-             cancels."
-        );
-        assert_eq!(
-            shortcut_held(&defaults, Command::Reply, &chord("<Control>k")),
-            "Control K. It is the shortcut for Search chats now, which will be left without \
-             one. Enter confirms, Escape cancels."
-        );
-        assert_eq!(
-            shortcut_held(&defaults, Command::MuteMicrophone, &chord("<Control>k")),
-            "Control K. Outside calls it stays the shortcut for Search chats. Enter confirms, \
-             Escape cancels."
-        );
-        assert_eq!(
-            history_key_description(&defaults),
-            "Up and Down move between messages, R replies, E edits, F forwards, C opens a \
-             channel post's comments, Space plays and pauses a voice message, and selects a \
-             message in selection mode, Shift with Left or Right changes the playback speed, \
-             Control Space starts or ends selection mode, Delete deletes, \
-             Control C copies, Control S saves media, Control R records a voice message, F5 \
-             retries a failed send, Control Enter opens selectable message text, Enter opens \
-             media, a poll, comments, a shared contact, or the quoted message, Control End jumps to the \
-             newest. \
-             The Menu key or Shift F10 opens all actions for the focused message."
-        );
-        assert_eq!(
-            emoji_button_description(&defaults),
-            "Opens categorized emoji. Control Shift E opens it from the conversation. In the \
-             picker, Control Left and Control Right switch categories"
-        );
-        assert_eq!(
-            attach_button_description(&defaults),
-            "Opens the attach menu: photo, file, a new poll, or a contact. Control Shift A opens it from \
-             anywhere in this conversation"
-        );
-        assert_eq!(
-            participants_description(&defaults),
-            "Up and Down read participants. Control M mutes the one you are on. Menu key opens \
-             actions."
-        );
-        assert_eq!(shortcut_row_value(&defaults, Command::Reply), "R");
-        assert_eq!(chord_spoken(&chord("<Control>i")), "Control I");
-        assert_eq!(chord_visible(&chord("<Control>Left")), "Ctrl+Left");
-        assert_eq!(
-            shortcut_taken_from(&[Command::Reply, Command::Edit, Command::Forward]).as_deref(),
-            Some("Reply, Edit and Forward have no shortcut now")
+            shortcuts_reset_all_done(true),
+            t!("shortcuts-reset-all-done")
         );
         assert_eq!(
             shortcuts_reset_all_done(false),
-            "Every shortcut is already at its default"
+            t!("shortcuts-reset-all-nothing")
+        );
+        assert_ne!(
+            shortcuts_reset_all_done(true),
+            shortcuts_reset_all_done(false)
+        );
+    }
+
+    #[test]
+    fn a_rows_value_is_its_visible_chord() {
+        let defaults = Keymap::default();
+        assert_eq!(shortcut_row_value(&defaults, Command::Reply), "R");
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Edit, chord("r"));
+        assert_eq!(
+            shortcut_row_value(&Keymap::new(&overrides), Command::Reply),
+            t!("shortcuts-no-shortcut")
         );
     }
 

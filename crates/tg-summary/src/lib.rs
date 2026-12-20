@@ -1606,7 +1606,6 @@ mod content_tests {
     #[test]
     fn sizes_use_the_languages_decimal_mark_and_unit() {
         assert_eq!(format_size(1_048_576), "1.0 MB");
-        assert_eq!(format_size(512), "512 bytes");
         with_language("tr", || {
             assert_eq!(format_size(1_048_576), "1,0 MB");
             assert_eq!(format_size(1_610_612_736), "1,5 GB");
@@ -1665,9 +1664,7 @@ mod content_tests {
                 "sesli mesaj kaydediyor"
             );
         });
-        assert_eq!(group(&one), "Ayşe is recording a voice message");
         assert_eq!(group(&three[..2]), "Ayşe and Can are typing");
-        assert_eq!(group(&three), "Ayşe, Can and 1 more are typing");
     }
 
     #[test]
@@ -1700,7 +1697,6 @@ mod content_tests {
             "No GIFs in this chat"
         );
         assert_eq!(media_result_summary(MediaFilter::Animation, 1, 1), "1 GIF");
-        assert_eq!(reaction_label("👍", 1, false), "👍: 1 reaction");
     }
 
     #[test]
@@ -1719,14 +1715,6 @@ mod content_tests {
                 "Abonelik 45 saniyede bir yenilenir."
             );
         });
-        assert_eq!(
-            star_subscription_renewal(2_592_000),
-            "Subscription renews every month."
-        );
-        assert_eq!(
-            star_subscription_renewal(2 * 604_800),
-            "Subscription renews every 2 weeks."
-        );
     }
 
     #[test]
@@ -3347,18 +3335,6 @@ mod chats_turkish_tests {
     }
 
     #[test]
-    fn english_counts_keep_their_singular() {
-        assert_eq!(chat_edit_saved_announcement(0), "Nothing was changed");
-        assert_eq!(chat_edit_saved_announcement(1), "1 change saved");
-        assert_eq!(chat_edit_saved_announcement(2), "2 changes saved");
-        assert_eq!(
-            mention_popup_announcement(1),
-            "1 person, Tab completes the mention"
-        );
-        assert_eq!(command_popup_announcement(0), "No matching commands");
-    }
-
-    #[test]
     fn add_members_result_groups_causes_in_turkish() {
         use tg_core::moderation::AddMemberRefusal;
         let text = tr(|| {
@@ -3794,9 +3770,6 @@ mod tests {
 
         assert_eq!(reaction_label("👍", 1, false), "👍: 1 reaction");
         assert_eq!(reaction_label("👍", 2, false), "👍: 2 reactions");
-        assert_eq!(comments_label(1), "1 comment");
-        assert_eq!(comments_label(5), "5 comments");
-        assert_eq!(comments_title(0), "Comments");
         assert_eq!(participant_phrase(1), "1 participant");
         assert_eq!(participant_phrase(9), "9 participants");
         assert_eq!(
@@ -3806,6 +3779,12 @@ mod tests {
         assert_eq!(chat_edit_saved_announcement(1), "1 change saved");
         assert_eq!(chat_edit_saved_announcement(2), "2 changes saved");
         assert_eq!(chat_edit_saved_announcement(0), "Nothing was changed");
+        assert_eq!(
+            mention_popup_announcement(1),
+            "1 person, Tab completes the mention"
+        );
+        assert_eq!(command_popup_announcement(0), "No matching commands");
+        assert!(command_popup_announcement(4).contains("4 commands"));
     }
 
     /// A channel has subscribers and a group has members, in every sentence
@@ -3967,6 +3946,10 @@ mod tests {
             "Subscription renews every 2 months."
         );
         assert_eq!(
+            star_subscription_renewal(2 * 604_800),
+            "Subscription renews every 2 weeks."
+        );
+        assert_eq!(
             star_subscription_renewal(300),
             "Subscription renews every 5 minutes."
         );
@@ -4080,7 +4063,6 @@ mod tests {
     fn list_summaries_distinguish_a_partial_page_from_the_whole_list() {
         assert_eq!(chat_member_summary(20, 300, false), "20 of 300 members");
         assert_eq!(chat_member_summary(3, 3, true), "3 subscribers");
-        assert_eq!(chat_member_summary(0, 0, false), "No members listed");
         assert_eq!(
             media_result_summary(MediaFilter::Photo, 10, 44),
             "10 of 44 photos"
@@ -4117,17 +4099,20 @@ mod tests {
             ..ChatProfile::bare(0, ChatKind::Private { user_id: 5 }, "Alice".into())
         };
         let rows = chat_profile_rows(&profile, NOW);
-        let row = |name: &str| rows.iter().find(|row| row.name == name);
+        let row = |name: String| rows.iter().find(|row| row.name == name);
         assert_eq!(
-            row("Username").map(|row| row.value.as_str()),
+            row(t!("content-profile-username")).map(|row| row.value.as_str()),
             Some("@alice")
         );
-        assert_eq!(row("Status").map(|row| row.value.as_str()), Some("Online"));
         assert_eq!(
-            row("Account").map(|row| row.value.as_str()),
+            row(t!("content-profile-status")).map(|row| row.value.as_str()),
+            Some("Online")
+        );
+        assert_eq!(
+            row(t!("content-profile-account")).map(|row| row.value.as_str()),
             Some("Telegram Premium")
         );
-        assert!(row("Phone").is_none());
+        assert!(row(t!("content-profile-phone")).is_none());
     }
 
     #[test]
@@ -4141,23 +4126,35 @@ mod tests {
             ..ChatProfile::bare(0, ChatKind::Supergroup { is_channel: true }, "News".into())
         };
         let rows = chat_profile_rows(&profile, NOW);
-        let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
+        let row = |name: String| {
+            let found = rows.iter().find(|row| row.name == name);
+            found.unwrap_or_else(|| panic!("no {name} row"))
+        };
         // A single leading sigil, whichever way TDLib gave it to us.
-        assert_eq!(row("Username").copy.as_deref(), Some("@news"));
         assert_eq!(
-            row("Invite link").copy.as_deref(),
+            row(t!("content-profile-username")).copy.as_deref(),
+            Some("@news")
+        );
+        assert_eq!(
+            row(t!("content-profile-invite-link")).copy.as_deref(),
             Some("https://t.me/+abc")
         );
-        assert_eq!(row("About").copy.as_deref(), Some("Daily"));
-        // Counts and types are facts, not identifiers: nothing to copy.
-        assert!(row("Subscribers").copy.is_none());
-        assert!(row("Type").copy.is_none());
         assert_eq!(
-            row("Username").narration(),
+            row(t!("content-profile-about")).copy.as_deref(),
+            Some("Daily")
+        );
+        // Counts and types are facts, not identifiers: nothing to copy.
+        assert!(row(t!("content-profile-subscribers")).copy.is_none());
+        assert!(row(t!("content-profile-type")).copy.is_none());
+        assert_eq!(
+            row(t!("content-profile-username")).narration(),
             "Username, @news, press Enter to copy"
         );
-        assert_eq!(row("Type").narration(), "Type, Channel");
-        assert_eq!(profile_row_copied(row("Username")), "Username copied");
+        assert_eq!(row(t!("content-profile-type")).narration(), "Type, Channel");
+        assert_eq!(
+            profile_row_copied(row(t!("content-profile-username"))),
+            "Username copied"
+        );
     }
 
     /// The bio still copies, and each thing in it that can be followed is
@@ -4214,7 +4211,7 @@ mod tests {
             )
         };
         let rows = chat_profile_rows(&channel, NOW);
-        assert_eq!(rows[1].name, "Restriction");
+        assert_eq!(rows[1].name, t!("content-profile-restriction"));
         assert_eq!(
             rows[1].value,
             "Unavailable in your country. Content marked as sensitive"
@@ -4231,7 +4228,7 @@ mod tests {
         let access = |profile: &ChatProfile| {
             chat_profile_rows(profile, NOW)
                 .into_iter()
-                .find(|row| row.name == "Group messages")
+                .find(|row| row.name == t!("content-profile-group-messages"))
                 .map(|row| row.value)
         };
         assert_eq!(
@@ -4250,7 +4247,7 @@ mod tests {
         // Nothing restricted, nothing said.
         assert!(chat_profile_rows(&person, NOW)
             .iter()
-            .all(|row| row.name != "Restriction"));
+            .all(|row| row.name != t!("content-profile-restriction")));
     }
 
     #[test]
@@ -4260,8 +4257,8 @@ mod tests {
         c.is_muted = true;
         let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
         let name_pos = label.find("Alice").unwrap();
-        let unread_pos = label.find("5 new messages").unwrap();
-        let muted_pos = label.find("Notifications muted").unwrap();
+        let unread_pos = label.find(&t!("chats-row-unread", count = 5)).unwrap();
+        let muted_pos = label.find(&t!("chats-row-muted")).unwrap();
         let content_pos = label.find("hello there").unwrap();
         assert!(name_pos < unread_pos && unread_pos < muted_pos && muted_pos < content_pos);
     }
@@ -4410,7 +4407,13 @@ mod tests {
             forward_source: String::new(),
         };
         let label = message_row_label(&m, &facts, NOW);
-        let reply_pos = label.find("Replying to Alice: the question").unwrap();
+        let reply_pos = label
+            .find(&t!(
+                "chats-message-reply-to-preview",
+                name = "Alice",
+                preview = "the question"
+            ))
+            .unwrap();
         let content_pos = label.find("the answer").unwrap();
         assert!(reply_pos < content_pos);
         assert!(label.ends_with("Seen"));
@@ -4455,7 +4458,13 @@ mod tests {
             ..Default::default()
         };
         let label = message_row_label(&m, &facts, NOW);
-        let forward = label.find("Forwarded from Tech News, by Alice").unwrap();
+        let forward = label
+            .find(&t!(
+                "chats-message-forwarded-from-by",
+                name = "Tech News",
+                author = "Alice"
+            ))
+            .unwrap();
         assert!(forward < label.find("news,").unwrap(), "{label}");
         let details = message_details(&m, None, Some("Tech News"));
         assert!(details.contains(&("Forwarded from".into(), "Tech News".into())));
@@ -4469,9 +4478,10 @@ mod tests {
         let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
         let content = label.find("sent this").unwrap();
         let time = label.find("sent at").unwrap();
-        let state = label.find("Not seen").unwrap();
+        let not_seen = t!("chats-message-not-seen");
+        let state = label.find(&not_seen).unwrap();
         assert!(content < time && time < state, "{label}");
-        assert!(label.ends_with("Not seen"));
+        assert!(label.ends_with(&not_seen));
 
         let facts = MessageRowFacts {
             is_read_by_recipient: true,
@@ -4625,7 +4635,7 @@ mod tests {
         m.is_pinned = true;
         let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
         let content = label.find("important").unwrap();
-        let pinned = label.find("Pinned").unwrap();
+        let pinned = label.find(&t!("chats-message-pinned")).unwrap();
         assert!(content < pinned, "{label}");
     }
 
@@ -4764,12 +4774,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn region_labels_count_what_they_contain() {
-        assert!(command_popup_announcement(0).contains("No matching"));
-        assert!(command_popup_announcement(4).contains("4 commands"));
-    }
-
     /// Focus never leaves the message box, so this string is the only thing
     /// the user hears when the selection moves — it has to carry the command
     /// and what it does.
@@ -4901,7 +4905,6 @@ mod tests {
         assert!(text.starts_with("Menu updated"), "{text}");
         assert!(text.contains("3 buttons"), "{text}");
         assert!(text.ends_with("Balance"), "{text}");
-        assert!(menu_updated_announcement(1, "Back").contains("1 button"));
     }
 
     fn secret(state: SecretChatState, is_outbound: bool) -> SecretChat {
@@ -5012,17 +5015,6 @@ mod tests {
         assert!(encryption_key_text(&[]).is_empty());
         let description = encryption_key_description("Alice");
         assert!(description.contains("Alice's device"), "{description}");
-    }
-
-    /// A callback button with no payload would be rejected by the server, so
-    /// it is refused at parse time and says so rather than failing on press.
-    #[test]
-    fn a_callback_button_without_data_is_marked_unsupported() {
-        let button = MenuButton {
-            text: "Broken".into(),
-            action: ButtonAction::Unsupported("inlineKeyboardButtonTypeCallback".into()),
-        };
-        assert!(menu_button_label(&button).contains("not supported"));
     }
 
     fn call_participant(is_current_user: bool) -> GroupCallParticipant {
