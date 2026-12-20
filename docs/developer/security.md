@@ -448,8 +448,10 @@ with its reason, in the manifest and here.
   signed, and Flatpak refuses an update the key did not sign. The private
   key, `FLATPAK_GPG_PRIVATE_KEY`, reaches only the signing step of a run
   that publishes; `scripts/sign-flatpak.sh` refuses a key that does not
-  match `packaging/flatpak/dev.lingram.Lingram.gpg`, and a dry run signs
-  with a throwaway key. If the key is lost or leaks, make a new one with
+  match `packaging/flatpak/dev.lingram.Lingram.gpg`, stops its GnuPG agent
+  when it ends, and a dry run signs with a throwaway key. The test that
+  starts the signed Flatpak runs in a job of its own, `check-site`, which
+  never held the key. If the key is lost or leaks, make a new one with
   `scripts/setup-release-repo.sh --key-only`, commit its public half, and
   tell users to remove and re-add the `lingram` remote: Flatpak trusts only
   the key it was given.
@@ -460,7 +462,8 @@ with its reason, in the manifest and here.
   The deb and the rpm are not signed with a key of their own.
 - **The install script asks before root** (invariant 188). It uses `sudo`
   only after the user answers on the terminal, or with `--yes`, refuses a
-  prefix every user can write to, and never removes the user's data.
+  prefix every user can write to and a Lingram the package manager
+  installed, and never removes the user's data.
 
 The workflows are described in detail in
 [CI and releases](ci-and-releases.md).

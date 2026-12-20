@@ -4,14 +4,17 @@
 #
 #   scripts/test-flatpak-site.sh SITE_DIR BUNDLE
 #
-# The repository in SITE_DIR must verify with the key the site publishes and
-# list Lingram; the signed BUNDLE (for this machine's architecture) must
+# The repository in SITE_DIR, added from the site's own lingram.flatpakrepo,
+# must verify with the key that file carries and list Lingram; the key must
+# outlast the seven days a dry run's files are kept; the signed BUNDLE (for
+# this machine's architecture) must
 # install with its signature checked, remember the repository as where its
 # updates come from, and start: `lingram --version` inside the sandbox
 # prints the workspace version. Runs as the current user, in a scratch
 # Flatpak installation that it removes afterwards; needs flatpak and network
 # access to Flathub for the runtime. The release workflow runs it in the job
-# `sign`.
+# `check-site`, apart from the job that holds the signing key, because it
+# starts Lingram. scripts/test-flatpak-update.sh checks updates.
 set -eu
 
 fail() {
@@ -43,15 +46,24 @@ grep -q "^GPGKey=$(base64 -w0 "$site/dev.lingram.Lingram.gpg")\$" "$site/lingram
 # unless the caller names one (to keep the runtime between runs).
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+
+# A bundle signed with an expired key no longer installs, so the key must
+# outlast the seven days a dry run keeps its files.
+mkdir -m 0700 "$scratch/gnupg"
+expires=$(GNUPGHOME=$scratch/gnupg gpg --batch --with-colons --show-keys "$site/$app_id.gpg" 2>/dev/null |
+    awk -F: '$1 == "pub" { print $7; exit }')
+if [ -n "$expires" ] && [ "$expires" -lt $(($(date +%s) + 7 * 86400)) ]; then
+    fail "the signing key expires on $(date -u -d "@$expires" +%F), before the dry run's files are deleted"
+fi
 export FLATPAK_USER_DIR="${FLATPAK_USER_DIR:-$scratch/flatpak}"
 flatpak uninstall --user --noninteractive "$app_id" >/dev/null 2>&1 || true
 flatpak remote-delete --user --force lingram-test >/dev/null 2>&1 || true
 
-# The repository, as `flatpak remote-add` of the published .flatpakrepo
-# would add it, but from the local copy: its summary must verify with the
-# key, and it must offer Lingram on this architecture.
-flatpak remote-add --user --gpg-import="$site/dev.lingram.Lingram.gpg" \
-    lingram-test "file://$site/repo"
+# The repository, added from the published .flatpakrepo with its address
+# pointed at the local copy: its summary must verify with the key the file
+# carries, and it must offer Lingram on this architecture.
+sed "s|^Url=.*|Url=file://$site/repo/|" "$site/lingram.flatpakrepo" >"$scratch/local.flatpakrepo"
+flatpak remote-add --user lingram-test "$scratch/local.flatpakrepo"
 flatpak remote-ls --user --columns=application lingram-test | grep -qx "$app_id" ||
     fail "the repository does not offer $app_id"
 

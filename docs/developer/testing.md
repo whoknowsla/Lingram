@@ -202,8 +202,11 @@ descriptions only.
   every release build, the tests on both processors, and then tests what it
   made: `scripts/test-packages.sh` installs and starts the archive, the deb,
   the rpm and the install script in distribution containers, the Flatpak's
-  AT-SPI check runs through `flatpak run`, and
-  `scripts/test-flatpak-site.sh` installs from the signed repository.
+  AT-SPI check runs through `flatpak run`,
+  `scripts/test-flatpak-update.sh` installs from a signed site's
+  flatpakref and updates to a next release, and
+  `scripts/test-flatpak-site.sh` adds the signed repository and installs
+  the signed bundle.
 
 The release's package tests need Docker and run locally too, given a
 directory holding the archive, the packages and `install.sh`:
@@ -213,6 +216,9 @@ scripts/build-packages.sh dist/lingram-<version>-linux-x86_64.tar.gz dist
 cp packaging/install.sh dist/
 scripts/test-packages.sh dist x86_64
 ```
+
+Name some of `archive`, `deb`, `rpm` and `install-script` after the
+processor to run only those.
 
 Pushing a branch other than `main` runs neither workflow, so run the gates
 yourself before pushing. The other ignored tests are never run in CI; run

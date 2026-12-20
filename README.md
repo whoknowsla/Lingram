@@ -79,8 +79,8 @@ system library with `sudo`:
 curl -fsSL https://github.com/whoknowsla/Lingram/releases/latest/download/install.sh | sh
 ```
 
-Run it again to update, or with `sh -s -- --uninstall` after `sh` to remove
-Lingram. On any distribution with Flatpak, including older ones, install the
+Run it again to update. To remove Lingram, end the command with
+`sh -s -- --uninstall` instead of `sh`. On any distribution with Flatpak, including older ones, install the
 Flatpak, which updates with your other Flatpak applications:
 
 ```sh

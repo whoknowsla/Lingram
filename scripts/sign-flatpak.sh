@@ -54,9 +54,11 @@ flathub=https://dl.flathub.org/repo/flathub.flatpakrepo
 committed_key=$project_dir/packaging/flatpak/$app_id.gpg
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 GNUPGHOME=$work/gnupg
 export GNUPGHOME
+# The agent holds the key in memory: stopped before its home is deleted, so
+# nothing that runs after this script can ask it to sign.
+trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$work"' EXIT
 mkdir -m 0700 "$GNUPGHOME"
 
 if [ -n "${FLATPAK_GPG_PRIVATE_KEY:-}" ]; then
@@ -64,8 +66,11 @@ if [ -n "${FLATPAK_GPG_PRIVATE_KEY:-}" ]; then
     throwaway=false
 else
     echo "sign-flatpak: FLATPAK_GPG_PRIVATE_KEY is not set; signing with a throwaway key, for a dry run only"
+    # Its secret half is deleted with this script's folder; the expiry only
+    # has to outlast the seven days a dry run keeps the bundles signed with
+    # it, which no longer install once it has passed.
     gpg --batch --quiet --passphrase '' --quick-gen-key \
-        'Lingram dry run, never published <dry-run@invalid>' rsa3072 sign 1d
+        'Lingram dry run, never published <dry-run@invalid>' rsa3072 sign 8d
     throwaway=true
 fi
 key=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')

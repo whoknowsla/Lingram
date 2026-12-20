@@ -168,8 +168,9 @@ The Flatpak has everything the other forms of a release have, with these excepti
 ## Installing
 
 - The deb and rpm packages do not update by themselves, and are not
-  signed with a key of their own; the install script and the Flatpak
-  update, and the release's checksums cover the packages.
+  signed with a key of their own; the release's checksums cover them. The
+  Flatpak updates with your other Flatpak applications, and the install
+  script updates Lingram each time you run it.
 - Releases need the GNU C library 2.39 or newer; on older distributions,
   such as Debian 12, only the Flatpak runs.
 - Releases are built for x86_64 and aarch64 processors only.

@@ -2,14 +2,16 @@
 # Installs every package a release builds in clean containers of the
 # distributions it is for, and checks that what was installed runs:
 #
-#   scripts/test-packages.sh DISTDIR ARCH
+#   scripts/test-packages.sh DISTDIR ARCH [CHECK...]
 #
 # DISTDIR holds the release's files for ARCH (x86_64 or aarch64), named as
 # the release names them. Each check ends by starting the installed
 # `lingram --version`, which loads every library the binary links: a missing
 # or too old system library fails it. The release workflow runs this in the
 # job `packages`; it needs Docker and network access for the images and the
-# distributions' packages. See docs/developer/ci-and-releases.md.
+# distributions' packages. CHECK names some of archive, deb, rpm and
+# install-script to run only those; all four run by default. See
+# docs/developer/ci-and-releases.md.
 set -eu
 
 fail() {
@@ -17,7 +19,7 @@ fail() {
     exit 1
 }
 
-[ "$#" -eq 2 ] || fail "usage: scripts/test-packages.sh DISTDIR x86_64|aarch64"
+[ "$#" -ge 2 ] || fail "usage: scripts/test-packages.sh DISTDIR x86_64|aarch64 [archive|deb|rpm|install-script...]"
 command -v docker >/dev/null 2>&1 || fail "required tool 'docker' not found"
 dist=$(CDPATH='' cd -- "$1" && pwd) || fail "no such directory: $1"
 arch=$2
@@ -25,6 +27,17 @@ case "$arch" in
     x86_64 | aarch64) ;;
     *) fail "unknown architecture '$arch'; expected x86_64 or aarch64" ;;
 esac
+shift 2
+checks=${*:-archive deb rpm install-script}
+for check in $checks; do
+    case "$check" in
+        archive | deb | rpm | install-script) ;;
+        *) fail "unknown check '$check'; expected archive, deb, rpm or install-script" ;;
+    esac
+done
+wants() {
+    case " $checks " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 version=$(python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' \
     "$project_dir/Cargo.toml")
@@ -108,6 +121,18 @@ installed_checks='
     test -f /usr/share/metainfo/dev.lingram.Lingram.metainfo.xml
     cd /
     test "$(lingram --version)" = "Lingram $VERSION"
+
+    # The install script never replaces or removes what the package manager
+    # installed.
+    if sh /dist/install.sh --uninstall --prefix /usr </dev/null >/tmp/guard.txt 2>&1; then
+        cat /tmp/guard.txt; echo "the install script removed the package'"'"'s files"; exit 1
+    fi
+    grep -q "package manager" /tmp/guard.txt
+    if sh /dist/install.sh --archive "/dist/$NAME.tar.gz" --prefix /usr --no-deps </dev/null >/tmp/guard.txt 2>&1; then
+        cat /tmp/guard.txt; echo "the install script replaced the package'"'"'s files"; exit 1
+    fi
+    grep -q "package manager" /tmp/guard.txt
+    test "$(lingram --version)" = "Lingram $VERSION"
     echo "installed and runs: Lingram $VERSION"
 '
 
@@ -149,12 +174,17 @@ check_rpm() {
     # zypper refuses an unsigned package unless told: the release's packages
     # are checked by SHA256SUMS and their provenance attestation instead.
     # shellcheck disable=SC2016
-    in_container opensuse/leap:16.0 "the rpm" "
-        zypper --non-interactive --quiet install --allow-unsigned-rpm '/dist/$rpm' diffutils >/dev/null
-        $installed_checks
-        zypper --non-interactive --quiet remove lingram >/dev/null
-        ! test -e /usr/bin/lingram
-        echo 'removed cleanly'"
+    # Leap is the oldest openSUSE the release supports, Tumbleweed the one
+    # that changes first.
+    for image in opensuse/leap:16.0 opensuse/tumbleweed:latest; do
+        # shellcheck disable=SC2016
+        in_container "$image" "the rpm" "
+            zypper --non-interactive --quiet install --allow-unsigned-rpm '/dist/$rpm' diffutils >/dev/null
+            $installed_checks
+            zypper --non-interactive --quiet remove lingram >/dev/null
+            ! test -e /usr/bin/lingram
+            echo 'removed cleanly'"
+    done
 }
 
 # The install script, as a user of each distribution family runs it: with
@@ -183,12 +213,32 @@ install_script_checks='
     test -f "$PREFIX/share/icons/hicolor/scalable/apps/dev.lingram.Lingram.svg"
     test -f "$PREFIX/share/metainfo/dev.lingram.Lingram.metainfo.xml"
 
+    # No icon cache where there was none: GTK would trust it over icons
+    # other programs add later.
+    ! test -e "$PREFIX/share/icons/hicolor/icon-theme.cache"
+
     # Run again with no terminal and without --yes: nothing to ask, nothing
     # to do, and a half-written copy an interrupted run left is cleared.
     mkdir -p "$PREFIX/lib/lingram.new/left-over"
     $installer </dev/null >/tmp/again.txt 2>&1
     grep -q "already installed" /tmp/again.txt
     ! test -e "$PREFIX/lib/lingram.new"
+
+    # Running it again puts back a missing command and menu entry.
+    rm "$PREFIX/bin/lingram" "$PREFIX/share/applications/dev.lingram.Lingram.desktop"
+    $installer </dev/null >/tmp/again.txt 2>&1
+    grep -q "already installed" /tmp/again.txt
+    test "$("$PREFIX/bin/lingram" --version)" = "Lingram $VERSION"
+    grep -qx "Exec=$PREFIX/bin/lingram" "$PREFIX/share/applications/dev.lingram.Lingram.desktop"
+
+    # An older copy is replaced, and nothing of it is left beside the new one.
+    rm "$PREFIX/lib/lingram/lingram"
+    printf "#!/bin/sh\necho Lingram 0.9.0\n" >"$PREFIX/lib/lingram/lingram"
+    chmod 755 "$PREFIX/lib/lingram/lingram"
+    $installer </dev/null >/tmp/update.txt 2>&1
+    grep -q "Installed Lingram $VERSION" /tmp/update.txt
+    cmp "/tmp/archive/$NAME/lingram" "$PREFIX/lib/lingram/lingram"
+    ! test -e "$PREFIX/lib/lingram.old"
 
     # A download that does not match its checksum is never installed.
     if sh /dist/install.sh --archive "/tmp/bad/$NAME.tar.gz" --yes >/tmp/bad.txt 2>&1; then
@@ -224,14 +274,43 @@ check_install_script() {
         apt-get install -y -qq --no-install-recommends sudo >/dev/null
         useradd -m tester
         echo 'tester ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/tester
+        # ffmpeg cannot be installed, as when another repository's ffmpeg
+        # conflicts with the distribution's.
+        printf 'Package: ffmpeg\\nPin: release *\\nPin-Priority: -1\\n' >/etc/apt/preferences.d/no-ffmpeg
         $install_script_setup
         cat >/tmp/as-user.sh <<'END'
 set -eu
 NAME=\$1 VERSION=\$2 PREFIX=\$HOME/.local
-sh /dist/install.sh --archive /tmp/release/\$NAME.tar.gz --yes
+# On a terminal, as a person runs it: everything it and the package manager
+# print is plain lines, with no progress bar redrawn over itself, which a
+# screen reader would read again and again.
+script -qec \"sh /dist/install.sh --archive /tmp/release/\$NAME.tar.gz --yes\" /tmp/first.txt </dev/null
+if perl -ne 'exit 1 if /\\r(?!\\n)/' /tmp/first.txt; then :; else
+    cat -A /tmp/first.txt | grep -m5 '\\^M[^\$]'; echo 'the install printed a line redrawn over itself'; exit 1
+fi
 $install_script_checks
+
+# Optional packages that fail to install leave Lingram installed, and say so.
+printf 'y\\n' | script -qec \"sh /dist/install.sh --archive /tmp/release/\$NAME.tar.gz --prefix /tmp/optional\" /tmp/optional.txt
+grep -q 'could not be installed' /tmp/optional.txt
+test \"\$(/tmp/optional/bin/lingram --version)\" = \"Lingram \$VERSION\"
 END
         su tester -s /bin/sh -c \"sh /tmp/as-user.sh \$NAME \$VERSION\""
+
+    # A system whose C library is too old, or not GNU's, is told to use the
+    # Flatpak before anything is installed.
+    for image in ubuntu:22.04 alpine:latest; do
+        # shellcheck disable=SC2016
+        in_container "$image" "the install script refusing this system" "
+            $install_script_setup
+            if sh /dist/install.sh --archive /tmp/release/\$NAME.tar.gz --yes </dev/null >/tmp/old.txt 2>&1; then
+                cat /tmp/old.txt; echo 'installed where it cannot run'; exit 1
+            fi
+            cat /tmp/old.txt
+            grep -q 'GNU C library' /tmp/old.txt
+            grep -q -- '--flatpak' /tmp/old.txt
+            ! test -e /usr/local/lib/lingram"
+    done
 
     # Fedora and Arch Linux as root: Lingram goes to /usr/local. Without a
     # terminal to ask and without --yes, missing libraries stop the install
@@ -254,8 +333,8 @@ END
     done
 }
 
-check_archive
-check_deb
-check_rpm
-check_install_script
+if wants archive; then check_archive; fi
+if wants deb; then check_deb; fi
+if wants rpm; then check_rpm; fi
+if wants install-script; then check_install_script; fi
 printf '\ntest-packages: every check passed for %s\n' "$name"

@@ -323,6 +323,8 @@ Shared widget and accessibility infrastructure:
   writes the GitHub Pages site.
 - `scripts/test-flatpak-site.sh`: checks the signed repository as a user's
   Flatpak meets it.
+- `scripts/test-flatpak-update.sh`: checks that an installed Flatpak
+  updates from one release's repository to the next.
 - `scripts/setup-release-repo.sh`: once per repository: the signing key,
   its secret, and GitHub Pages.
 - `scripts/check_atspi.py`: the check itself: it launches the fixture and

@@ -197,7 +197,8 @@ repository, are skipped with a notice.
 | `build` | each processor | `contents: read` | the gates, the release build, the archive |
 | `packages` | each processor | `contents: read` | the deb and the rpm, tested with the install script |
 | `flatpak` | each processor | `contents: read` | the Flatpak repository and the AT-SPI check through it |
-| `sign` | x86_64 | `contents: read` | the signed repository, bundles and Pages site, tested |
+| `sign` | x86_64 | `contents: read` | the signed repository, bundles and Pages site |
+| `check-site` | x86_64 | `contents: read` | the signed site, as a user's Flatpak meets it |
 | `publish` | x86_64 | `contents: write`, attestations | `SHA256SUMS`, attestations, the GitHub release |
 | `pages` | x86_64 | `pages: write` | the Flatpak repository on GitHub Pages |
 
@@ -297,15 +298,24 @@ in containers:
 
 - unpacks the archive on Ubuntu 24.04 and runs `lingram --version`;
 - installs the deb with `apt` on Ubuntu 24.04 and Debian 13, and the rpm
-  with `dnf` on Fedora and with `zypper` on openSUSE Leap, checks that every
-  installed file is the archive's, that the menu entry, icon and metainfo
-  are in place, runs `lingram --version` from `/`, and removes the package;
+  with `dnf` on Fedora and with `zypper` on openSUSE Leap and Tumbleweed,
+  checks that every installed file is the archive's, that the menu entry,
+  icon and metainfo are in place, that the install script refuses to
+  replace or remove the package's files, runs `lingram --version` from `/`,
+  and removes the package;
 - runs the install script on Ubuntu as a user with `sudo`, and as root on
   Fedora and Arch Linux (x86_64 only, which is all Arch publishes): the
-  libraries installed for real, a second run that finds nothing to do and
-  clears a stale half-written copy, a bad checksum refused, `--uninstall`
-  keeping the user's data, a prefix with a space in it, and, as root with
-  no terminal, a refusal to install libraries without `--yes`.
+  libraries installed for real, on Ubuntu under a terminal with no line
+  redrawn over itself; a second run that finds nothing to do, clears a
+  stale half-written copy and puts back a deleted command and menu entry;
+  an older copy replaced; no icon cache made where there was none; a bad
+  checksum refused; `--uninstall` keeping the user's data; a prefix with a
+  space in it; optional packages that cannot be installed leaving Lingram
+  installed; and, as root with no terminal, a refusal to install libraries
+  without `--yes`;
+- runs it on Ubuntu 22.04 and Alpine, whose C libraries cannot start a
+  release, where it must refuse before installing anything and point to
+  the Flatpak.
 
 The deb, the rpm and `install.sh` are uploaded as `packages-<processor>`.
 
@@ -316,7 +326,8 @@ once per processor (see [the Flatpak](#the-flatpak)).
 
 1. Install `flatpak`, `flatpak-builder`, `desktop-file-utils`, `appstream`,
    `librsvg2-common` (gdk-pixbuf's SVG loader, with which `flatpak`
-   validates the exported icon) and the AT-SPI check's packages.
+   validates the exported icon), `ostree`, `gnupg` and the AT-SPI check's
+   packages.
 2. **Allow user namespaces**: bubblewrap, which every Flatpak build and run
    goes through, needs one, and Ubuntu 24.04 confines them with AppArmor.
 3. **Build the Flatpak**: `scripts/build-flatpak.sh` with the archive.
@@ -325,7 +336,15 @@ once per processor (see [the Flatpak](#the-flatpak)).
    the accessibility workflow's check in English and Turkish, with the
    fixture started by `flatpak run`, so the tree is the one Orca reaches
    through Flatpak's accessibility bus.
-5. Upload the OSTree repository, tarred, as `flatpak-repo-<processor>`.
+5. **Updates reach an installed copy**: `scripts/test-flatpak-update.sh`
+   publishes the repository twice, the second time as a new commit in a new
+   repository with no history, as every release does, both signed by a copy
+   of `scripts/sign-flatpak.sh` with a key made for the test. It installs
+   the first through `packaging/install.sh --flatpak` from the site's
+   `lingram.flatpakref`, requires `flatpak update` to bring the second,
+   requires a second run of the install script to find it current, and
+   starts it.
+6. Upload the OSTree repository, tarred, as `flatpak-repo-<processor>`.
 
 ### Job sign
 
@@ -336,16 +355,26 @@ and writes the Pages site and the signed bundles (see
 [the Flatpak repository](#the-flatpak-repository)). The signing step's
 environment holds `FLATPAK_GPG_PRIVATE_KEY` only when the run publishes; a
 publishing run without it fails, and a dry run signs with a throwaway key.
-Then `scripts/test-flatpak-site.sh` checks the result as a user meets it,
-under `dbus-run-session`: it adds the repository from the site's
-`.flatpakrepo`, lists Lingram in it, installs the signed x86_64 bundle,
-which must name the repository as its origin, and runs
-`lingram --version` in it. The bundles are uploaded as `flatpak-bundles`
-and the site as the Pages artifact.
+The script stops its GnuPG agent and deletes the key when it ends, and
+nothing of the project's runs in this job. The bundles are uploaded as
+`flatpak-bundles`, and the site as `flatpak-site` and as the Pages
+artifact.
+
+### Job check-site
+
+Needs `sign`; runs with `contents: read` (30-minute limit), on a runner
+that never held the key, because it starts Lingram.
+`scripts/test-flatpak-site.sh` checks the site as a user meets it, under
+`dbus-run-session`: it adds the repository from the site's
+`.flatpakrepo`, with its address pointed at the local copy, so the key that
+file carries must verify the summary; lists Lingram in it; requires the key
+to outlast the seven days a dry run keeps its files; installs the signed
+x86_64 bundle, which must name the published repository as its origin; and
+runs `lingram --version` in it.
 
 ### Job publish
 
-Needs `build`, `packages` and `sign`, and runs only when publishing
+Needs `build`, `packages`, `sign` and `check-site`, and runs only when publishing
 (20-minute limit). It downloads every archive, package, bundle and
 `install.sh`, writes `SHA256SUMS` over them all, and, in a public
 repository, signs a provenance attestation for each with
@@ -478,7 +507,9 @@ The bundles it writes are signed and name the repository's address, so a
 copy installed from a bundle updates from the repository. The site's
 address is `https://whoknowsla.github.io/Lingram`;
 `LINGRAM_FLATPAK_URL` overrides it for a fork. Without a key in the
-environment it signs with a throwaway key that expires within a day.
+environment it signs with a throwaway key that expires in eight days, past
+the seven a dry run keeps its bundles: a bundle signed with an expired key
+no longer installs.
 
 ### Checksums and provenance
 
@@ -494,14 +525,21 @@ workflow and commit that built it.
 `packaging/install.sh`, attached to every release, is what
 `curl -fsSL https://github.com/whoknowsla/Lingram/releases/latest/download/install.sh | sh`
 runs. It is POSIX `sh`, with its body in functions called on the last line.
-It finds the newest version from where GitHub's `releases/latest` redirects
+It first refuses a system whose C library is not GNU's at version 2.39 or
+newer (`getconf GNU_LIBC_VERSION`), which could not start a release, and
+points to `--flatpak`; and a prefix where the package manager owns
+`lib/lingram/lingram` or `bin/lingram`. It finds the newest version from where GitHub's `releases/latest` redirects
 (or takes `--version`), downloads the archive and `SHA256SUMS` over HTTPS,
 checks the one against the other, and installs into `~/.local`, or
 `/usr/local` as root, or `--prefix`: the archive in `lib/lingram`, a link
 `bin/lingram`, the menu entry with `Exec=` set to the full path, the icon
 and the metainfo. It reads `/etc/os-release` to find `apt`, `dnf`, `pacman`
 or `zypper`, names the missing required and optional packages, and installs
-them only after asking on `/dev/tty`. The rules it keeps are invariant 188;
+them only after asking on `/dev/tty`, with the package manager's output
+passed through a pipe, so that it prints plain lines rather than progress
+bars. Optional packages that fail leave the install going. A second run
+of an installed version writes the command and menu entry again, and with
+`--flatpak` updates an installed Flatpak. The rules it keeps are invariant 188;
 its user-facing description is the user guide's
 [Installation](../user-guide/installation.md#installing-with-the-install-script).
 

@@ -23,7 +23,8 @@ set -eu
 
 main() {
     repository=whoknowsla/Lingram
-    flatpakref=https://whoknowsla.github.io/Lingram/lingram.flatpakref
+    # LINGRAM_FLATPAKREF names another site's, for a fork or a test.
+    flatpakref=${LINGRAM_FLATPAKREF:-https://whoknowsla.github.io/Lingram/lingram.flatpakref}
     app_id=dev.lingram.Lingram
 
     prefix='' version='' mode=install assume_yes=false check_deps=true archive=''
@@ -187,6 +188,24 @@ install_command() {
     esac
 }
 
+# Runs a command with its output passed through a pipe, so that no package
+# manager draws a progress bar over the same line again and again, which a
+# screen reader would read each time: on a pipe they print plain lines.
+# Answers the command's own exit status.
+through_pipe() {
+    status_file=$(mktemp)
+    {
+        status=0
+        "$@" </dev/null 2>&1 || status=$?
+        echo "$status" >"$status_file"
+    } | cat
+    status=$(cat "$status_file")
+    rm -f "$status_file"
+    return "${status:-1}"
+}
+
+# Installs packages with the distribution's package manager, as root.
+# Answers 1 if the package manager failed.
 run_install_command() {
     if [ "$(id -u)" -eq 0 ]; then
         elevate=''
@@ -198,16 +217,25 @@ run_install_command() {
         fail "installing packages needs root, and neither sudo nor doas is installed. Install them yourself with: $(install_command "$1")"
     fi
     say "Running: $(install_command "$1")"
+    # sudo asks for the password on the terminal itself; asked here, before
+    # the package manager's output goes through the pipe.
+    if [ -n "$elevate" ]; then
+        $elevate true </dev/null || return 1
+    fi
     if [ "$family" = apt ]; then
-        $elevate apt-get update -q </dev/null || fail "apt-get update failed."
+        through_pipe $elevate apt-get -q update || return 1
     fi
     # shellcheck disable=SC2086 # one argument per package name
     case "$family" in
-        apt) $elevate apt-get install -y -q $1 </dev/null ;;
-        dnf) $elevate dnf install -y $1 </dev/null ;;
-        pacman) $elevate pacman -S --needed --noconfirm $1 </dev/null ;;
-        zypper) $elevate zypper --non-interactive install $1 </dev/null ;;
-    esac || fail "the package manager could not install: $1"
+        apt) through_pipe $elevate apt-get -q -y -o Dpkg::Use-Pty=0 install $1 ;;
+        dnf) through_pipe $elevate dnf -y install $1 ;;
+        pacman) through_pipe $elevate pacman -S --needed --noconfirm --noprogressbar $1 ;;
+        zypper) through_pipe $elevate zypper --non-interactive install $1 ;;
+    esac
+}
+
+install_required() {
+    run_install_command "$1" || fail "the package manager could not install: $1. Lingram cannot start without them."
 }
 
 # The libraries Lingram cannot start without, and the ones that add
@@ -223,12 +251,12 @@ ensure_dependencies() {
     if [ -n "$missing" ]; then
         say "Lingram needs these packages, which are not installed: $missing."
         if [ "$assume_yes" = true ]; then
-            run_install_command "$missing"
+            install_required "$missing"
         else
             status=0
             ask "Install them now?" yes || status=$?
             case "$status" in
-                0) run_install_command "$missing" ;;
+                0) install_required "$missing" ;;
                 1) fail "Lingram cannot start without them. Install them with: $(install_command "$missing")" ;;
                 *) fail "there is no terminal to ask whether to install them. Install them with: $(install_command "$missing"), or run the installer again with --yes." ;;
             esac
@@ -243,10 +271,12 @@ ensure_dependencies() {
     else
         ask "Install them as well?" no || status=$?
     fi
-    if [ "$status" -eq 0 ]; then
-        run_install_command "$optional"
-    else
+    if [ "$status" -ne 0 ]; then
         say "Skipped. To install them later, run: $(install_command "$optional")"
+    elif ! run_install_command "$optional"; then
+        # Another repository's package of the same program, such as a
+        # different ffmpeg, can conflict; Lingram works without them.
+        say "The optional packages could not be installed; Lingram is installed without them. To try again later, run: $(install_command "$optional")"
     fi
 }
 
@@ -298,6 +328,23 @@ verify() {
     say "Checked $(basename -- "$file") against SHA256SUMS."
 }
 
+# Releases are built against the GNU C library of Ubuntu 24.04. Older ones,
+# and other C libraries, cannot start them, so those systems are sent to the
+# Flatpak, which brings its own, before anything is installed.
+require_glibc() {
+    found=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
+    major=${found%%.*} minor=${found#*.}
+    minor=${minor%%.*}
+    case "$major$minor" in
+        '' | *[!0-9]*)
+            fail "Lingram's releases need the GNU C library 2.39 or newer, which this system does not use. Install the Flatpak instead, which brings its own: run the installer again with --flatpak."
+            ;;
+    esac
+    if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 39 ]; }; then
+        fail "Lingram's releases need the GNU C library 2.39 or newer, and this system has $found. Install the Flatpak instead, which brings its own: run the installer again with --flatpak."
+    fi
+}
+
 machine_arch() {
     case "$(uname -m)" in
         x86_64 | amd64) echo x86_64 ;;
@@ -314,6 +361,23 @@ refuse_shared() {
     fi
 }
 
+# Whether the distribution's package manager owns a file.
+package_owns() {
+    { command -v dpkg-query >/dev/null 2>&1 && dpkg-query -S "$1" >/dev/null 2>&1; } ||
+        { command -v rpm >/dev/null 2>&1 && rpm -qf "$1" >/dev/null 2>&1; } ||
+        { command -v pacman >/dev/null 2>&1 && pacman -Qo "$1" >/dev/null 2>&1; }
+}
+
+# Refuses to replace or remove a Lingram the package manager installed, as
+# from the deb or the rpm into /usr.
+refuse_packaged() {
+    for file in "$prefix/lib/lingram/lingram" "$prefix/bin/lingram"; do
+        if [ -e "$file" ] && package_owns "$file"; then
+            fail "Lingram in $prefix was installed by the package manager, so the installer leaves it alone. Update or remove it with the package manager, or choose another place with --prefix."
+        fi
+    done
+}
+
 installed_version() {
     if [ -x "$prefix/lib/lingram/lingram" ]; then
         "$prefix/lib/lingram/lingram" --version 2>/dev/null </dev/null | sed -n 's/^Lingram //p'
@@ -323,6 +387,8 @@ installed_version() {
 install_release() {
     [ "$(uname -s)" = Linux ] || fail "Lingram runs on Linux only."
     arch=$(machine_arch)
+    require_glibc
+    refuse_packaged
     for directory in "$prefix" "$prefix/lib" "$prefix/bin"; do
         refuse_shared "$directory"
     done
@@ -356,7 +422,9 @@ install_release() {
     fi
 
     if [ "$(installed_version)" = "$version" ]; then
-        say "Lingram $version is already installed in $prefix. There is nothing to do."
+        # Its command and menu entry are written again, in case they went.
+        integrate
+        say "Lingram $version is already installed in $prefix, with its command and menu entry. There is nothing else to do."
         return 0
     fi
 
@@ -377,7 +445,20 @@ install_release() {
     fi
     mv "$staging" "$prefix/lib/lingram"
     rm -rf "$prefix/lib/lingram.old"
+    integrate
 
+    say "Installed Lingram $version in $prefix/lib/lingram."
+    say "Start it from your application menu, where it is called Lingram, or by running: $prefix/bin/lingram"
+    case ":${PATH:-}:" in
+        *":$prefix/bin:"*) ;;
+        *) say "$prefix/bin is not on your PATH, so typing lingram alone will not find it until you add it." ;;
+    esac
+    say "To update it later, run this installer again. To remove it, run it with --uninstall."
+}
+
+# The command on the PATH, the menu entry, the icon and the metainfo, for
+# the copy in lib/lingram. Writing them again changes nothing.
+integrate() {
     mkdir -p "$prefix/bin" "$prefix/share/applications" \
         "$prefix/share/icons/hicolor/scalable/apps" "$prefix/share/metainfo"
     ln -sfn ../lib/lingram/lingram "$prefix/bin/lingram"
@@ -398,26 +479,22 @@ install_release() {
         "$prefix/share/icons/hicolor/scalable/apps/"
     cp "$prefix/lib/lingram/share/metainfo/$app_id.metainfo.xml" "$prefix/share/metainfo/"
     refresh_menus
-
-    say "Installed Lingram $version in $prefix/lib/lingram."
-    say "Start it from your application menu, where it is called Lingram, or by running: $prefix/bin/lingram"
-    case ":${PATH:-}:" in
-        *":$prefix/bin:"*) ;;
-        *) say "$prefix/bin is not on your PATH, so typing lingram alone will not find it until you add it." ;;
-    esac
-    say "To update it later, run this installer again. To remove it, run it with --uninstall."
 }
 
 refresh_menus() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$prefix/share/applications" 2>/dev/null || true
     fi
-    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" 2>/dev/null || true
+    # Only a cache that is already there: GTK trusts a cache over the
+    # folder, so one made here would hide icons other programs add later
+    # without refreshing it.
+    if [ -f "$prefix/share/icons/hicolor/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q "$prefix/share/icons/hicolor" 2>/dev/null || true
     fi
 }
 
 uninstall() {
+    refuse_packaged
     found=false
     if [ -e "$prefix/lib/lingram" ]; then
         rm -rf "$prefix/lib/lingram" "$prefix/lib/lingram.new" "$prefix/lib/lingram.old"
@@ -445,10 +522,17 @@ install_flatpak() {
         status=0
         if [ "$assume_yes" = true ]; then status=0; else ask "Install Flatpak now?" yes || status=$?; fi
         case "$status" in
-            0) run_install_command flatpak ;;
+            0) install_required flatpak ;;
             1) fail "install it with: $(install_command flatpak), then run this again." ;;
             *) fail "there is no terminal to ask. Install it with: $(install_command flatpak), or run the installer again with --yes." ;;
         esac
+    fi
+    if flatpak info --user "$app_id" >/dev/null 2>&1; then
+        # Installed already: running the installer again updates it.
+        through_pipe flatpak update --user --noninteractive "$app_id" ||
+            fail "Flatpak could not update Lingram."
+        say "The Lingram Flatpak was already installed, and is now the newest version. Start it from your application menu, or with: flatpak run $app_id"
+        return 0
     fi
     say "Installing the Lingram Flatpak from $flatpakref. The first time, Flatpak also installs the GNOME runtime from Flathub, several hundred megabytes."
     if [ "$assume_yes" = false ]; then
@@ -456,7 +540,7 @@ install_flatpak() {
         ask "Go ahead?" yes || status=$?
         [ "$status" -ne 1 ] || fail "nothing was installed."
     fi
-    flatpak install --user --noninteractive --from "$flatpakref" </dev/null ||
+    through_pipe flatpak install --user --noninteractive --from "$flatpakref" ||
         fail "Flatpak could not install Lingram."
     say "Installed. Start Lingram from your application menu, or with: flatpak run $app_id"
     say "It updates with your other Flatpak applications, or when you run: flatpak update"

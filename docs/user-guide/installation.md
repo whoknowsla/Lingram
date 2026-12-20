@@ -36,7 +36,8 @@ other distribution, including older releases of those.
 
 - Linux on an x86_64 or aarch64 processor, with the GNU C library 2.39 or
   newer: Debian 13, Ubuntu 24.04, Fedora 40, openSUSE Leap 16, Arch Linux, or
-  newer releases of them. On older distributions use the Flatpak.
+  newer releases of them. On older distributions use the Flatpak; the
+  script says so and stops before it installs anything.
 - `curl`, `tar` and `sha256sum`, which nearly every distribution has.
 - For installing the libraries in
   [System requirements](#system-requirements): Debian, Ubuntu, Fedora, Arch
@@ -70,6 +71,11 @@ Run as root, the script installs into `/usr/local` instead, for every user
 of the computer. If `~/.local/bin` is not on your `PATH`, the script says
 so; the menu entry works either way.
 
+Everything the script and your package manager print is plain lines, with
+no progress bars. If the optional packages cannot be installed, for example
+because another repository's `ffmpeg` is in the way, the script says so and
+installs Lingram without them.
+
 The script never uses `sudo` without asking. When nothing can answer its
 question, as when another script runs it, it stops instead, and prints the
 command that would install the libraries. Add `--yes` to install the
@@ -96,7 +102,8 @@ example `curl -fsSL … | sh -s -- --uninstall`, or after `sh install.sh`:
 - `--no-deps` neither checks nor installs libraries.
 - `--uninstall` removes Lingram.
 - `--flatpak` installs the Flatpak instead, as in
-  [Installing the Flatpak](#installing-the-flatpak).
+  [Installing the Flatpak](#installing-the-flatpak), or updates it when it
+  is installed.
 - `--archive FILE` installs from a release archive you already downloaded,
   checked against the `SHA256SUMS` file beside it if there is one.
 - `--help` lists the options.
@@ -104,7 +111,8 @@ example `curl -fsSL … | sh -s -- --uninstall`, or after `sh install.sh`:
 ### Updating and removing
 
 To update, run the same command again. When the newest version is already
-installed it says so and changes nothing. The new version is unpacked beside
+installed it says so, puts back its command and menu entry if they went
+missing, and changes nothing else. The new version is unpacked beside
 the old one and started once before it takes the old one's place, so a
 download that went wrong never leaves you without a working Lingram.
 
@@ -193,7 +201,8 @@ Orca works with the Flatpak exactly as with any other copy of Lingram.
 
 The packages install Lingram for every user of the computer, with the
 command `/usr/bin/lingram`, the menu entry and the icon, and the libraries
-it needs, which your package manager installs with it. Download the package
+it needs, which your package manager installs with it. The install script
+leaves a Lingram a package installed alone. Download the package
 for your processor from the newest release, open a terminal in the folder
 that holds it, and install it:
 
@@ -220,9 +229,10 @@ that holds it, and install it:
 
 The packages are not signed with a key of their own: check one against the
 release's checksums first, as in [Checking a download](#checking-a-download).
-They need the same distributions as the install script, and recommend the
-optional libraries, which `apt` and `dnf` install too unless you have told
-them not to.
+They need the same distributions as the install script. They recommend
+the optional libraries, which `apt`, `dnf` and `zypper` install too unless
+you have told them not to; the deb only suggests `ffmpeg`, so on Debian and
+Ubuntu install it yourself for screen sharing.
 
 A package does not update by itself. To update, install the newer release's
 package the same way. To remove Lingram, run `sudo apt remove lingram`,
