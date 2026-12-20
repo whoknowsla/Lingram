@@ -687,6 +687,48 @@ mod tests {
         assert!(entries[2].is_first && entries[2].is_last);
     }
 
+    /// Which messages start a group decides which ones say their sender's
+    /// name. A group holds one sender's messages less than 900 s apart:
+    /// 899 s keeps it, 900 s starts a new one, and so does another sender
+    /// however soon. A chat posting as itself is a sender too.
+    #[test]
+    fn a_group_ends_at_900_seconds_or_another_sender() {
+        let as_chat = |id, date, chat_id| Message {
+            sender_user_id: None,
+            sender_chat_id: Some(chat_id),
+            ..msg(id, date, 0, false)
+        };
+        let starts = |messages: Vec<Message>| -> Vec<bool> {
+            let mut w = HistoryWindow::new();
+            w.reset_initial(messages, 0, true, true);
+            w.rows()
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Message(entry) => Some(entry.is_first),
+                    _ => None,
+                })
+                .collect()
+        };
+        let t = noon(1);
+        assert_eq!(
+            starts(vec![
+                msg(1, t, 5, false),
+                msg(2, t + 899, 5, false),
+                msg(3, t + 899 + 900, 5, false),
+                msg(4, t + 899 + 901, 6, false),
+            ]),
+            [true, false, true, true]
+        );
+        assert_eq!(
+            starts(vec![
+                as_chat(1, t, -100),
+                as_chat(2, t + 10, -100),
+                as_chat(3, t + 20, -200),
+            ]),
+            [true, false, true]
+        );
+    }
+
     #[test]
     fn unread_divider_before_oldest_incoming_unread() {
         let mut w = HistoryWindow::new();

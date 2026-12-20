@@ -696,6 +696,23 @@ mod tests {
     /// An older page that adds nothing is repeated the same way, but never
     /// latches: the oldest edge only gates requests, so leaving it open costs
     /// one more ask rather than a silent history.
+    #[test]
+    fn an_older_page_that_adds_nothing_is_repeated_but_never_latches() {
+        let mut loader = HistoryLoader::new();
+        load_initial(&mut loader, 0, Some(60), (10..60).map(msg).collect());
+        let mut request = loader.begin_older();
+        let mut asks = 0;
+        while let Some(req) = request.take() {
+            asks += 1;
+            assert!(asks <= EDGE_MAX_ATTEMPTS + 1, "the repeats must be bounded");
+            request = loader.apply_older(&req, vec![msg(10)]).retry;
+        }
+        assert_eq!(asks, EDGE_MAX_ATTEMPTS + 1);
+        assert!(!loader.window.oldest_loaded());
+        assert!(!loader.is_loading());
+        assert!(loader.begin_older().is_some(), "a later scroll asks again");
+    }
+
     /// A first answer with nothing in it, from a chat whose newest message is
     /// known, used to latch both edges on an empty window: no message to page
     /// from, no page ever asked for, an empty history until the chat was
