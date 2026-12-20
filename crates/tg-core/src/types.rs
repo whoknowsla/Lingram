@@ -4061,6 +4061,70 @@ mod reply_markup_tests {
         assert_eq!(markup.buttons()[0].action, ButtonAction::Buy);
     }
 
+    /// Each kind of button needs the field that says where it goes; one
+    /// without it is unsupported, never a button that opens nothing.
+    #[test]
+    fn a_button_without_its_destination_is_unsupported() {
+        let inline = |kind: Value| {
+            ReplyMarkup::parse(&json!({
+                "@type": "replyMarkupInlineKeyboard",
+                "rows": [[{"text": "Go", "type": kind}]],
+            }))
+            .buttons()[0]
+                .action
+                .clone()
+        };
+        let url = "https://a.example/";
+        for (kind, expected) in [
+            (
+                json!({"@type": "inlineKeyboardButtonTypeUrl", "url": url}),
+                ButtonAction::Url(url.into()),
+            ),
+            (
+                json!({"@type": "inlineKeyboardButtonTypeLoginUrl", "url": url, "id": 1, "forward_text": ""}),
+                ButtonAction::Url(url.into()),
+            ),
+            (
+                json!({"@type": "inlineKeyboardButtonTypeWebApp", "url": url}),
+                ButtonAction::WebApp(url.into()),
+            ),
+            (
+                json!({"@type": "inlineKeyboardButtonTypeUser", "user_id": 42}),
+                ButtonAction::User(42),
+            ),
+        ] {
+            assert_eq!(inline(kind.clone()), expected, "{kind}");
+        }
+        for empty in [
+            json!({"@type": "inlineKeyboardButtonTypeUrl", "url": ""}),
+            json!({"@type": "inlineKeyboardButtonTypeLoginUrl", "url": "", "id": 1}),
+            json!({"@type": "inlineKeyboardButtonTypeWebApp", "url": ""}),
+            json!({"@type": "inlineKeyboardButtonTypeUser", "user_id": 0}),
+        ] {
+            assert!(
+                matches!(inline(empty.clone()), ButtonAction::Unsupported(_)),
+                "{empty}"
+            );
+        }
+        let keyboard = |url: &str| {
+            ReplyMarkup::parse(&json!({
+                "@type": "replyMarkupShowKeyboard",
+                "rows": [[{"text": "Open", "type": {"@type": "keyboardButtonTypeWebApp", "url": url}}]],
+            }))
+            .buttons()[0]
+            .action
+            .clone()
+        };
+        assert_eq!(
+            keyboard(url),
+            ButtonAction::KeyboardWebApp {
+                url: url.into(),
+                button_text: "Open".into(),
+            }
+        );
+        assert!(matches!(keyboard(""), ButtonAction::Unsupported(_)));
+    }
+
     #[test]
     fn a_nameless_button_is_dropped_and_other_markups_carry_no_menu() {
         let markup = ReplyMarkup::parse(&json!({
@@ -4652,6 +4716,127 @@ mod tests {
             };
             assert_eq!(is_listened, viewed);
         }
+    }
+
+    /// Each kind of media is read with the fields TDLib's schema gives it:
+    /// its own file, length, name and caption, which narration then says.
+    #[test]
+    fn every_media_kind_is_read_with_its_own_fields() {
+        let file = |id: i64| {
+            json!({
+                "@type": "file",
+                "id": id,
+                "size": 2048,
+                "expected_size": 2048,
+                "local": {"path": "", "is_downloading_completed": false, "downloaded_size": 0},
+            })
+        };
+        let caption = json!({"@type": "formattedText", "text": "look", "entities": []});
+        let audio = |title: &str| {
+            json!({
+                "@type": "messageAudio",
+                "audio": {
+                    "@type": "audio",
+                    "duration": 200,
+                    "title": title,
+                    "performer": "Band",
+                    "file_name": "track.mp3",
+                    "audio": file(3),
+                },
+                "caption": caption,
+            })
+        };
+        let cases = [
+            (
+                json!({
+                    "@type": "messageVideo",
+                    "video": {"@type": "video", "duration": 30, "file_name": "clip.mp4", "video": file(1)},
+                    "caption": caption,
+                }),
+                MessageContent::Video {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(1)),
+                    duration: 30,
+                    file_name: "clip.mp4".into(),
+                },
+            ),
+            (
+                json!({
+                    "@type": "messageAnimation",
+                    "animation": {"@type": "animation", "duration": 4, "animation": file(2)},
+                    "caption": caption,
+                }),
+                MessageContent::Animation {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(2)),
+                    duration: 4,
+                },
+            ),
+            (
+                audio("Song"),
+                MessageContent::Audio {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(3)),
+                    duration: 200,
+                    title: "Song".into(),
+                    performer: "Band".into(),
+                },
+            ),
+            (
+                // No title: the file's name stands in for it.
+                audio(""),
+                MessageContent::Audio {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(3)),
+                    duration: 200,
+                    title: "track.mp3".into(),
+                    performer: "Band".into(),
+                },
+            ),
+            (
+                json!({
+                    "@type": "messageDocument",
+                    "document": {"@type": "document", "file_name": "report.pdf", "document": file(4)},
+                    "caption": caption,
+                }),
+                MessageContent::Document {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(4)),
+                    file_name: "report.pdf".into(),
+                },
+            ),
+            (
+                json!({
+                    "@type": "messageContact",
+                    "contact": {
+                        "@type": "contact",
+                        "phone_number": "+15550100",
+                        "first_name": "Ann",
+                        "last_name": "Lee",
+                        "vcard": "",
+                        "user_id": 7,
+                    },
+                }),
+                MessageContent::Contact(SharedContact {
+                    first_name: "Ann".into(),
+                    last_name: "Lee".into(),
+                    phone_number: "+15550100".into(),
+                    user_id: 7,
+                }),
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(MessageContent::parse(&content), expected, "{content}");
+        }
+        assert_eq!(FileRef::parse(&file(4)).id, 4);
+    }
+
+    #[test]
+    fn a_list_is_read_item_by_item_and_anything_else_is_empty() {
+        let numbers = |v: &Value| parse_list(v, |item| item.as_i64().unwrap_or(0));
+        assert_eq!(numbers(&json!([1, 2, 3])), [1, 2, 3]);
+        assert!(numbers(&json!({"a": 1})).is_empty());
+        assert!(numbers(&Value::Null).is_empty());
     }
 
     #[test]
