@@ -215,10 +215,27 @@ mod tests {
             assert_eq!(plain.accessible_role(), gtk::AccessibleRole::ListItem);
             assert_eq!(button.accessible_role(), gtk::AccessibleRole::Button);
             assert_eq!(link.accessible_role(), gtk::AccessibleRole::Link);
-            assert_eq!(
-                status_label("Saved").accessible_role(),
-                gtk::AccessibleRole::Status
-            );
+            // Each row is spoken as its narration, whatever it shows: a
+            // labelled row shows "Grace" and is "Grace, member".
+            use crate::test_support::accessible_label_is;
+            for (row, spoken) in [
+                (&narration, "Grace, member"),
+                (&labelled, "Grace, member"),
+                (&plain, "3 reactions"),
+                (&button, "Open"),
+                (&link, "Site"),
+            ] {
+                assert_eq!(accessible_label_is(row, spoken), Ok(()));
+            }
+            assert_eq!(inner_label(&labelled).label(), "Grace");
+
+            // A status is read from its text as it changes, never from a
+            // name fixed when it was made (accessibility rule 12).
+            let status = status_label("Saved");
+            assert_eq!(status.accessible_role(), gtk::AccessibleRole::Status);
+            assert_eq!(accessible_label_is(&status, "Saved"), Ok(()));
+            status.set_label("Could not save");
+            assert_eq!(accessible_label_is(&status, "Could not save"), Ok(()));
         });
     }
 }

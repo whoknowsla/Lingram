@@ -50,7 +50,14 @@ into each test module:
 - `crates/tg-gtk/src/test_support.rs`: `pump_until`, which runs a main
   context until a condition holds or a deadline passes, and
   `with_private_context`, which runs a test on a main context of its own,
-  so it never needs the process-default one `gtk::init` holds.
+  so it never needs the process-default one `gtk::init` holds. For display
+  tests: `list_window`, a presented window with a list of named rows;
+  `open_one_item_menu` and `close_menu`, which open a row's menu and close
+  it, waiting until it lets go of the list so the window can be destroyed;
+  `wired_keys` and `capture_keys`, which find the capture-phase key
+  controller the code under test added; `press`, which emits that
+  controller's `key-pressed` signal in process; and `accessible_label_is`,
+  which compares a widget's accessible Label through GTK's own test API.
 
 ## Isolation rules
 
@@ -190,7 +197,10 @@ Some tests are marked `#[ignore]` with a reason, and run only when asked for
 with `--ignored`. They fall into four groups:
 
 - **Display tests** (`"requires a display"`), in `crates/tg-gtk/src/widgets.rs`,
-  `menu.rs`, `keymap.rs`, `chat_view.rs` and `app.rs`. The two teardown tests
+  `focus.rs`, `menu.rs`, `keymap.rs`, `calls.rs`, `media.rs`, `chat_view.rs` and
+  `app.rs`. Keys and clicks reach them as the controller's own signal,
+  emitted in the test's process (`test_support::press`): nothing is sent to
+  the display. The two teardown tests
   (a conversation view, and a whole account surface) start a TDLib client on a
   database directory they cannot create, so the client is never given
   parameters and reaches no network; the surface's also loads the installed
@@ -255,9 +265,9 @@ there and holds the lock while it runs:
   later display test then fails at once rather than queue behind it, since
   GTK cannot be started again on another thread.
 
-Display tests need a display and an accessibility bus. CI runs the 13 that
+Display tests need a display and an accessibility bus. CI runs the 16 that
 need nothing else; locally, add the web engine's view test if WebKitGTK 6.0
-is installed (14):
+is installed (17):
 
 ```sh
 # as CI does
@@ -273,7 +283,7 @@ xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored \
 The skipped ones are the probes and measurements below, which need real
 devices, NTgCalls or libmpv, and the live web window test, which needs
 WebKitGTK, OpenSSL and an accessibility registry the session bus can
-start. CI checks that exactly 13 passed, so adding or removing a display
+start. CI checks that exactly 16 passed, so adding or removing a display
 test means changing that count in `.github/workflows/accessibility.yml`.
 
 ## The deterministic AT-SPI fixture
@@ -340,7 +350,7 @@ descriptions only.
 ## Tests in CI
 
 - **`.github/workflows/accessibility.yml`**, on pushes to `main` and on pull
-  requests, runs `scripts/check-atspi.sh` and the 13 display tests that need
+  requests, runs `scripts/check-atspi.sh` and the 16 display tests that need
   no hardware, NTgCalls, libmpv or WebKitGTK under Xvfb, and fails unless
   exactly that many passed.
 - **`.github/workflows/checks.yml`**, on pushes to `main` and on pull
