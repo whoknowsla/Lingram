@@ -842,9 +842,23 @@ mod tests {
     fn button_descriptions_name_the_key_their_command_has() {
         let defaults = Keymap::default();
         let key = |command: Command| chord_spoken(defaults.chord(command).expect("a default"));
+        // The keymap after some other command took `command`'s key: the
+        // user moved it, so no sentence may still name it.
+        let taken_from = |command: Command| -> Keymap {
+            let chord = defaults.chord(command).expect("a default").clone();
+            Command::ALL
+                .into_iter()
+                .filter(|taker| *taker != command)
+                .find_map(|taker| {
+                    let mut overrides = Overrides::default();
+                    (overrides.assign(taker, chord.clone()) == Some(vec![command]))
+                        .then(|| Keymap::new(&overrides))
+                })
+                .unwrap_or_else(|| panic!("no command can take {command:?}'s key"))
+        };
         type Describe = fn(&Keymap) -> String;
         type WithKey = fn(String) -> String;
-        let descriptions: [(Command, Describe, WithKey, String); 3] = [
+        let descriptions: [(Command, Describe, WithKey, String); 12] = [
             (
                 Command::EmojiPicker,
                 emoji_button_description,
@@ -863,25 +877,80 @@ mod tests {
                 |chord| t!("shortcuts-participants-description-key", chord = chord),
                 t!("shortcuts-participants-description"),
             ),
+            (
+                Command::SelectMessages,
+                chat_list_key_description,
+                |chord| t!("shortcuts-chat-list-keys-select", chord = chord),
+                t!("chat-list-keys"),
+            ),
+            (
+                Command::SelectMessages,
+                selection_mode_hint,
+                |chord| t!("shortcuts-selection-hint-key", chord = chord),
+                t!("shortcuts-selection-hint"),
+            ),
+            (
+                Command::RecordVoice,
+                record_button_description,
+                |chord| t!("shortcuts-record-description-key", chord = chord),
+                t!("shortcuts-record-description"),
+            ),
+            (
+                Command::RecordVoice,
+                recording_status,
+                |chord| t!("shortcuts-recording-status-key", chord = chord),
+                t!("shortcuts-recording-status"),
+            ),
+            (
+                Command::OpenComments,
+                comments_hint,
+                |chord| t!("shortcuts-comments-hint-key", chord = chord),
+                t!("shortcuts-comments-hint"),
+            ),
+            (
+                Command::ReturnToCall,
+                call_still_running,
+                |chord| t!("shortcuts-call-still-running-key", chord = chord),
+                t!("shortcuts-call-still-running"),
+            ),
+            (
+                Command::VoiceCall,
+                voice_call_button_description,
+                |chord| t!("shortcuts-voice-call-description-key", chord = chord),
+                t!("shortcuts-voice-call-description"),
+            ),
+            (
+                Command::VideoCall,
+                video_call_button_description,
+                |chord| t!("shortcuts-video-call-description-key", chord = chord),
+                t!("shortcuts-video-call-description"),
+            ),
+            (
+                Command::RetrySend,
+                |keymap| failed_send_footer(keymap, true),
+                |chord| t!("shortcuts-failed-send-key", chord = chord),
+                t!("shortcuts-failed-send"),
+            ),
         ];
         for (command, describe, with_key, without_key) in descriptions {
             assert_eq!(describe(&defaults), with_key(key(command)), "{command:?}");
-            // Its key given to another command takes it away from this one.
-            let mut overrides = Overrides::default();
-            let taker = [Command::SaveFile, Command::Forward, Command::MuteMicrophone]
-                .into_iter()
-                .find(|taker| {
-                    overrides.assign(*taker, defaults.chord(command).expect("a default").clone())
-                        == Some(vec![command])
-                })
-                .expect("a command that can take the key");
-            let without = Keymap::new(&overrides);
-            assert_eq!(
-                without.chord(command),
-                None,
-                "{command:?} kept it from {taker:?}"
-            );
+            let without = taken_from(command);
+            assert_eq!(without.chord(command), None, "{command:?}");
             assert_eq!(describe(&without), without_key, "{command:?}");
+        }
+    }
+
+    /// Each command is its own row on the Settings page: two with one name
+    /// could not be told apart by ear.
+    #[test]
+    fn every_command_has_a_name_of_its_own() {
+        let mut seen = std::collections::BTreeMap::new();
+        for command in Command::ALL {
+            let label = shortcut_command_label(command);
+            assert!(!label.trim().is_empty(), "{command:?}");
+            if let Some(other) = seen.insert(label.clone(), command) {
+                panic!("{other:?} and {command:?} are both called {label:?}");
+            }
         }
     }
 

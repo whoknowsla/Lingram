@@ -1914,9 +1914,9 @@ pub fn forward_author(origin: &tg_core::types::ForwardOrigin) -> String {
     }
 }
 
-/// Message row narration, composed in a fixed order: sender → unread →
-/// reply → forward →
-/// content → edited → sending state / date → read.
+/// Message row narration, composed in a fixed order: sender → reply →
+/// forward → content → comments (a channel post) → pinned → edited →
+/// sending state or time → delivery (an outgoing message outside a channel).
 pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(8);
 
@@ -3509,6 +3509,99 @@ mod tests {
         }
     }
 
+    /// The same remote string, wherever else a sender, a source, a signature,
+    /// a reply or a description reaches speech: cleaned in each, inside the
+    /// sentence around it.
+    #[test]
+    fn remote_names_inside_sentences_are_cleaned_too() {
+        use super::*;
+        use tg_core::types::{ForwardOrigin, ReplyTo};
+        let hostile = "a\u{202E}b\u{2066}c\u{200B}d\u{1B}e";
+        let signed = ForwardOrigin::Chat {
+            chat_id: -100,
+            author_signature: hostile.into(),
+        };
+        let mut message = Message {
+            reply_to: Some(ReplyTo {
+                chat_id: 1,
+                message_id: 5,
+                quote_text: String::new(),
+            }),
+            forward_origin: Some(signed.clone()),
+            ..tg_core::types::test_message(10, 1_700_000_000, 5, false)
+        };
+        message.content = MessageContent::Text(FormattedText::plain("body"));
+        let row = message_row_label(
+            &message,
+            &MessageRowFacts {
+                reply_sender: "Ann".into(),
+                reply_preview: hostile.into(),
+                forward_source: hostile.into(),
+                ..MessageRowFacts::default()
+            },
+            1_700_000_000,
+        );
+        let last = Chat {
+            last_message: Some(Message {
+                content: MessageContent::Text(FormattedText::plain("hi")),
+                ..tg_core::types::test_message(9, 1_700_000_000, 6, false)
+            }),
+            ..tg_core::types::test_chat(1, "Team")
+        };
+        let facts = ChatRowFacts {
+            last_sender_name: hostile.into(),
+            ..ChatRowFacts::default()
+        };
+        let Some(PreviewPrefix::Sender(sender)) = chat_row_preview_parts(&last, &facts).0 else {
+            panic!("the last message's sender is the prefix");
+        };
+        let details = details::message_details(&message, Some(hostile), Some(hostile));
+        let detail = |key: &str| {
+            let name = tg_i18n::message(key, None);
+            details
+                .iter()
+                .find(|(label, _)| *label == name)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| panic!("a {key} line"))
+        };
+        let invite = chat_invite_preview(&tg_core::links::ChatInvite {
+            chat_id: 0,
+            kind: tg_core::links::InviteChatKind::Group,
+            title: "Team".into(),
+            description: hostile.into(),
+            member_count: 3,
+            creates_join_request: false,
+            requires_subscription: false,
+        });
+        let request = join_request_label(
+            hostile,
+            "",
+            &tg_core::join_requests::JoinRequest {
+                user_id: 7,
+                date: 1_700_000_000 - 60,
+                bio: String::new(),
+            },
+            1_700_000_000,
+        );
+        let cleaned = [
+            ("forward", forward_label(&signed, hostile)),
+            ("row", row),
+            ("preview sender", sender),
+            ("details sender", detail("details-sender")),
+            ("details source", detail("details-forwarded-from")),
+            ("details author", detail("details-forward-author")),
+            ("invite", invite),
+            ("join request", request),
+        ];
+        for (place, label) in cleaned {
+            assert!(label.contains("abcde"), "{place}: {label:?}");
+            assert!(
+                !label.contains(['\u{202E}', '\u{2066}', '\u{200B}', '\u{1B}']),
+                "{place}: {label:?}"
+            );
+        }
+    }
+
     #[test]
     fn stopping_a_screen_share_says_the_screen_is_private_again() {
         // "Stopped" alone leaves the question the user actually has open.
@@ -4389,6 +4482,253 @@ mod tests {
         assert!(chat_row_label(&chat("Bob"), &ChatRowFacts::default(), NOW).contains("hello there"));
         assert!(!chat_row_preview(&c, &ChatRowFacts::default()).contains("hello there"));
         assert!(chat_row_preview(&chat("Bob"), &ChatRowFacts::default()).contains("hello there"));
+    }
+
+    /// A secret chat's row, spoken, shown and split for the list's prefix,
+    /// carries its state and nothing of a draft or a last message; with no
+    /// state known yet it carries nothing at all.
+    #[test]
+    fn a_secret_chat_row_shows_its_state_and_never_its_content() {
+        use tg_core::types::{SecretChat, SecretChatState};
+        let mut c = chat("Bob");
+        c.kind = ChatKind::Secret {
+            user_id: 5,
+            secret_chat_id: 1,
+        };
+        c.draft = Some(Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("unsent words"),
+        });
+        let facts = ChatRowFacts {
+            last_sender_name: "Bob".into(),
+            secret_chat: Some(SecretChat {
+                id: 1,
+                user_id: 5,
+                state: SecretChatState::Pending,
+                is_outbound: true,
+                key_hash: Vec::new(),
+                layer: 0,
+            }),
+            ..ChatRowFacts::default()
+        };
+        let state = secret_chat_state_label(
+            SecretChatState::Pending,
+            true,
+            &chat_display_title(&c, &facts),
+        );
+        let label = chat_row_label(&c, &facts, NOW);
+        let preview = chat_row_preview(&c, &facts);
+        let parts = chat_row_preview_parts(&c, &facts);
+        assert!(label.contains(&state), "{label}");
+        assert_eq!(preview, state);
+        assert_eq!(parts, (None, state.clone()));
+        for leaked in ["unsent words", "hello there"] {
+            assert!(!label.contains(leaked), "{label}");
+            assert!(!preview.contains(leaked), "{preview}");
+        }
+
+        let unknown = ChatRowFacts::default();
+        assert_eq!(chat_row_preview(&c, &unknown), "");
+        assert_eq!(chat_row_preview_parts(&c, &unknown), (None, String::new()));
+        let label = chat_row_label(&c, &unknown, NOW);
+        assert!(!label.contains("unsent words") && !label.contains("hello there"));
+    }
+
+    /// Every part a message row can say, present at once, in the order the
+    /// narration fixes. Comments are said only for a channel post and
+    /// delivery never is, so the two messages between them say everything.
+    #[test]
+    fn every_part_of_a_message_is_said_in_its_fixed_order() {
+        use tg_core::types::{ForwardOrigin, MessageReplyInfo};
+        let origin = ForwardOrigin::HiddenUser { name: "Cy".into() };
+        let facts = MessageRowFacts {
+            sender_name: "Ann".into(),
+            reply_sender: "Bob".into(),
+            reply_preview: "the question".into(),
+            is_read_by_recipient: false,
+            forward_source: "Cy".into(),
+        };
+        let base = Message {
+            reply_to: Some(ReplyTo {
+                chat_id: 1,
+                message_id: 5,
+                quote_text: String::new(),
+            }),
+            forward_origin: Some(origin.clone()),
+            is_pinned: true,
+            edit_date: NOW - 10,
+            ..text_message(10, "the answer", false)
+        };
+        let reply = t!(
+            "chats-message-reply-to-preview",
+            name = "Bob",
+            preview = "the question"
+        );
+        let forward = forward_label(&origin, "Cy");
+        let content = content_details(&base.content);
+        let pinned = t!("chats-message-pinned");
+        let edited = t!("chats-message-edited");
+        let when = When::of(base.date, NOW);
+        let (key, time, date) = (when.key(), when.time(), when.date());
+        let received = t!(
+            "chats-message-received",
+            when = key,
+            time = time.as_str(),
+            date = date.as_str()
+        );
+        let sent = t!(
+            "chats-message-sent",
+            when = key,
+            time = time.as_str(),
+            date = date.as_str()
+        );
+
+        let post = Message {
+            is_channel_post: true,
+            reply_info: Some(MessageReplyInfo {
+                reply_count: 3,
+                last_read_inbox_message_id: 0,
+                last_read_outbox_message_id: 0,
+                last_message_id: 0,
+            }),
+            ..base.clone()
+        };
+        let comments = comments_label(3);
+        assert_eq!(
+            message_row_label(&post, &facts, NOW),
+            ["Ann", &reply, &forward, &content, &comments, &pinned, &edited, &received].join(", ")
+        );
+
+        let mine = Message {
+            is_outgoing: true,
+            ..base
+        };
+        let not_seen = t!("chats-message-not-seen");
+        assert_eq!(
+            message_row_label(&mine, &facts, NOW),
+            ["Ann", &reply, &forward, &content, &pinned, &edited, &sent, &not_seen].join(", ")
+        );
+    }
+
+    /// What a media message says in the chat list (the kind and its words)
+    /// against what its row says (also the file's name without a caption,
+    /// the performer, "Not played", the length, and the size while the file
+    /// is only on the server), for every kind the other tests leave out.
+    #[test]
+    fn details_add_length_state_and_remote_size_to_every_media_kind() {
+        use tg_core::types::{FileRef, Poll, PollKind, SharedContact};
+        let remote = FileRef {
+            expected_size: 2048,
+            ..Default::default()
+        };
+        let downloaded = FileRef {
+            size: 2048,
+            is_downloading_completed: true,
+            local_path: "/cache/f".into(),
+            ..Default::default()
+        };
+        let size = format_size(2048);
+        let join = |parts: &[&str]| parts.join(", ");
+        let video = t!("content-video");
+        let gif = t!("content-gif");
+        let music = t!("content-music");
+        let round = t!("content-round-message");
+        let not_played = t!("content-not-played");
+        let poll = t!("content-poll");
+        let votes = t!("content-poll-votes", count = 4);
+        let contact = t!("content-contact");
+        let rows: Vec<(MessageContent, String, String)> = vec![
+            (
+                MessageContent::Video {
+                    caption: String::new(),
+                    file: remote.clone(),
+                    duration: 65,
+                    file_name: "clip.mp4".into(),
+                },
+                join(&[&video]),
+                join(&[&video, "clip.mp4", "1:05", &size]),
+            ),
+            (
+                MessageContent::Video {
+                    caption: "at the beach".into(),
+                    file: downloaded.clone(),
+                    duration: 65,
+                    file_name: "clip.mp4".into(),
+                },
+                join(&[&video, "at the beach"]),
+                join(&[&video, "at the beach", "1:05"]),
+            ),
+            (
+                MessageContent::Animation {
+                    caption: String::new(),
+                    file: remote.clone(),
+                    duration: 3,
+                },
+                join(&[&gif]),
+                join(&[&gif, "0:03", &size]),
+            ),
+            (
+                MessageContent::Audio {
+                    caption: String::new(),
+                    file: remote.clone(),
+                    duration: 200,
+                    title: "Song".into(),
+                    performer: "Band".into(),
+                },
+                join(&[&music, "Song"]),
+                join(&[&music, "Song", "Band", "3:20", &size]),
+            ),
+            (
+                MessageContent::VideoNote {
+                    file: remote.clone(),
+                    duration: 12,
+                    is_listened: false,
+                },
+                join(&[&round]),
+                join(&[&round, &not_played, "0:12", &size]),
+            ),
+            (
+                MessageContent::VideoNote {
+                    file: downloaded,
+                    duration: 12,
+                    is_listened: true,
+                },
+                join(&[&round]),
+                join(&[&round, "0:12"]),
+            ),
+            (
+                MessageContent::Poll(Poll {
+                    id: 1,
+                    question: "Lunch?".into(),
+                    options: Vec::new(),
+                    total_voter_count: 4,
+                    can_see_results: true,
+                    is_anonymous: false,
+                    allows_multiple_answers: false,
+                    allows_revoting: true,
+                    is_closed: false,
+                    vote_restriction: String::new(),
+                    kind: PollKind::Regular,
+                    option_order: Vec::new(),
+                }),
+                join(&[&poll, "Lunch?"]),
+                join(&[&poll, "Lunch?", &votes]),
+            ),
+            (
+                MessageContent::Contact(SharedContact {
+                    first_name: "Ann".into(),
+                    last_name: "Lee".into(),
+                    phone_number: "+15550100".into(),
+                    user_id: 0,
+                }),
+                join(&[&contact, "Ann Lee"]),
+                join(&[&contact, "Ann Lee", "+15550100"]),
+            ),
+        ];
+        for (content, summary, details) in rows {
+            assert_eq!(content_summary(&content), summary, "{content:?}");
+            assert_eq!(content_details(&content), details, "{content:?}");
+        }
     }
 
     #[test]
