@@ -1212,6 +1212,24 @@ fn currency_decimals(currency: &str) -> u32 {
 mod tests {
     use super::*;
 
+    /// These are the tokens `sendPaymentForm` carries: usable by anyone who
+    /// reads a log line holding one.
+    #[test]
+    fn payment_credentials_never_print_their_token() {
+        let token = "tok_sentinel_4242";
+        for credentials in [
+            PaymentCredentials::New {
+                data: format!(r#"{{"id":"{token}"}}"#),
+                allow_save: false,
+            },
+            PaymentCredentials::Saved { id: token.into() },
+        ] {
+            let printed = format!("{credentials:?}");
+            assert!(!printed.contains(token), "{printed}");
+            assert!(printed.contains("<redacted>"), "{printed}");
+        }
+    }
+
     #[test]
     fn a_typed_amount_is_read_in_the_currencys_smallest_units() {
         assert_eq!(parse_amount("2.50", "USD"), Some(250));

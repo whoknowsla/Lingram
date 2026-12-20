@@ -280,7 +280,10 @@ mod tests {
         // The test runtime has one thread: one yield runs the task until it
         // waits for a state, the request already refused.
         tokio::task::yield_now().await;
-        assert!(!waiting.is_finished(), "it stopped waiting before the close");
+        assert!(
+            !waiting.is_finished(),
+            "it stopped waiting before the close"
+        );
         tx.send_replace(AuthState::Closing);
         tx.send_replace(AuthState::Closed);
         assert!(tokio::time::timeout(PATIENCE, waiting)

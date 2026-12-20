@@ -653,6 +653,15 @@ mod tests {
         let rights = send_rights(&private(), ChatPermissions::default(), None);
         assert!(rights.text && rights.voice);
         assert_eq!(rights.restriction, None);
+        // A person who takes no voice messages: their privacy setting
+        // arrives as the chat's voice-note permission.
+        let no_voice = ChatPermissions {
+            can_send_voice_notes: false,
+            ..ChatPermissions::default()
+        };
+        let rights = send_rights(&private(), no_voice, None);
+        assert!(rights.text);
+        assert!(!rights.voice);
     }
 
     #[test]
@@ -707,6 +716,33 @@ mod tests {
             })),
         );
         assert!(allowed.text && allowed.voice);
+    }
+
+    /// A creator or administrator attaches in a group whose permissions
+    /// take attaching away from members; a member there cannot.
+    #[test]
+    fn a_group_administrator_attaches_despite_group_permissions() {
+        let only_text = ChatPermissions {
+            can_send_basic_messages: true,
+            ..ChatPermissions::NONE
+        };
+        for status in [
+            ChatMemberStatus::administrator(ChatAdministratorRights::default()),
+            ChatMemberStatus::Creator {
+                is_anonymous: false,
+                is_member: true,
+            },
+        ] {
+            let rights = attach_rights(&GROUP, only_text, Some(status), PrivatePeer::default());
+            assert!(rights.photo && rights.document && rights.poll, "{status:?}");
+        }
+        let member = attach_rights(
+            &GROUP,
+            only_text,
+            Some(ChatMemberStatus::Member),
+            PrivatePeer::default(),
+        );
+        assert!(!member.photo && !member.document && !member.poll);
     }
 
     /// In a group the same administrator may write regardless of what the

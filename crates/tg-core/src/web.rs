@@ -573,6 +573,37 @@ pub fn theme_changed_payload(dark: bool) -> Value {
 mod tests {
     use super::*;
 
+    /// What each kind of page may use, exactly: a 3-D Secure page that got
+    /// the Telegram bridge, or an Instant View that got scripts or storage,
+    /// would be a hole, so a change to any of these has to edit this table.
+    #[test]
+    fn every_purpose_has_its_hardening() {
+        let only = |javascript, webgl, media, local_storage, bridge| Hardening {
+            javascript,
+            webgl,
+            media,
+            local_storage,
+            bridge,
+        };
+        for (purpose, hardening) in [
+            (
+                WebPurpose::PaymentForm,
+                only(true, false, false, true, true),
+            ),
+            (
+                WebPurpose::PaymentVerification,
+                only(true, false, false, true, false),
+            ),
+            (WebPurpose::MiniApp, only(true, true, true, true, true)),
+            (
+                WebPurpose::InstantView,
+                only(false, false, true, false, false),
+            ),
+        ] {
+            assert_eq!(purpose.hardening(), hardening, "{purpose:?}");
+        }
+    }
+
     #[test]
     fn only_https_loads_and_telegram_links_never_do() {
         let p = WebPurpose::PaymentForm;

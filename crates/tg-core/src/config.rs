@@ -351,6 +351,18 @@ pub fn data_dir() -> Result<PathBuf, ConfigError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn credentials_never_print_their_values() {
+        let credentials = ApiCredentials {
+            api_id: 7_654_321,
+            api_hash: "0123456789abcdef-sentinel".into(),
+        };
+        let printed = format!("{credentials:?}");
+        assert!(!printed.contains("7654321"), "{printed}");
+        assert!(!printed.contains("sentinel"), "{printed}");
+        assert_eq!(printed.matches("<redacted>").count(), 2, "{printed}");
+    }
+
     /// The shapes shells and dotenv tools write. Each used to reach TDLib —
     /// or the id parser — with its quotes or comment still attached.
     #[test]

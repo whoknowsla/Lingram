@@ -4080,6 +4080,117 @@ mod reply_markup_tests {
 mod tests {
     use super::*;
 
+    /// `setChatPermissions` and `setChatMemberStatus` replace the whole
+    /// object (invariant 70): every field TDLib's schema has is written, and
+    /// each one, set on its own, comes back as it went. The field lists are
+    /// td_api.tl's, so a schema update has to be brought here on purpose.
+    #[test]
+    fn permissions_and_rights_round_trip_field_by_field() {
+        const PERMISSIONS: [&str; 16] = [
+            "can_send_basic_messages",
+            "can_send_audios",
+            "can_send_documents",
+            "can_send_photos",
+            "can_send_videos",
+            "can_send_video_notes",
+            "can_send_voice_notes",
+            "can_send_polls",
+            "can_send_other_messages",
+            "can_add_link_previews",
+            "can_react_to_messages",
+            "can_edit_tag",
+            "can_change_info",
+            "can_invite_users",
+            "can_pin_messages",
+            "can_create_topics",
+        ];
+        const RIGHTS: [&str; 17] = [
+            "can_manage_chat",
+            "can_change_info",
+            "can_post_messages",
+            "can_edit_messages",
+            "can_delete_messages",
+            "can_invite_users",
+            "can_restrict_members",
+            "can_pin_messages",
+            "can_manage_topics",
+            "can_promote_members",
+            "can_manage_video_chats",
+            "can_post_stories",
+            "can_edit_stories",
+            "can_delete_stories",
+            "can_manage_direct_messages",
+            "can_manage_tags",
+            "is_anonymous",
+        ];
+        let fields = |json: &Value| -> std::collections::BTreeSet<String> {
+            json.as_object()
+                .expect("an object")
+                .keys()
+                .filter(|key| *key != "@type")
+                .cloned()
+                .collect()
+        };
+        let none = ChatPermissions::NONE.to_json();
+        assert_eq!(none["@type"], "chatPermissions");
+        assert_eq!(fields(&none), PERMISSIONS.map(String::from).into());
+        for field in PERMISSIONS {
+            let mut json = none.clone();
+            json[field] = true.into();
+            let parsed = ChatPermissions::parse(&json);
+            assert_ne!(parsed, ChatPermissions::NONE, "{field} is not read");
+            assert_eq!(parsed.to_json(), json, "{field}");
+        }
+        let no_rights = ChatAdministratorRights::default().to_json();
+        assert_eq!(no_rights["@type"], "chatAdministratorRights");
+        assert_eq!(fields(&no_rights), RIGHTS.map(String::from).into());
+        for field in RIGHTS {
+            let mut json = no_rights.clone();
+            json[field] = true.into();
+            let parsed = ChatAdministratorRights::parse(&json);
+            assert_ne!(
+                parsed,
+                ChatAdministratorRights::default(),
+                "{field} is not read"
+            );
+            assert_eq!(parsed.to_json(), json, "{field}");
+        }
+
+        // Every status, with what it carries. `can_be_edited` is TDLib's
+        // answer about this account and is not sent back.
+        let rights = ChatAdministratorRights {
+            can_pin_messages: true,
+            can_manage_tags: true,
+            ..Default::default()
+        };
+        let permissions = ChatPermissions {
+            can_send_polls: false,
+            ..ChatPermissions::ALL
+        };
+        for status in [
+            ChatMemberStatus::Creator {
+                is_anonymous: true,
+                is_member: false,
+            },
+            ChatMemberStatus::Administrator {
+                can_be_edited: false,
+                rights,
+            },
+            ChatMemberStatus::Member,
+            ChatMemberStatus::Restricted {
+                is_member: true,
+                restricted_until_date: 1_900_000_000,
+                permissions,
+            },
+            ChatMemberStatus::Left,
+            ChatMemberStatus::Banned {
+                banned_until_date: 1_900_000_000,
+            },
+        ] {
+            assert_eq!(ChatMemberStatus::parse(&status.to_json()), status);
+        }
+    }
+
     fn previewable_message_notification() -> NotificationItem {
         NotificationItem::parse(
             1,

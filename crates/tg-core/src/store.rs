@@ -1361,8 +1361,6 @@ mod tests {
         assert_eq!(writer.push_call_signal(9, vec![3]), 3);
     }
 
-    /// A call consumer's cursor is a sequence number; restarting the count
-    /// would hide every packet until it passed the old cursor again.
     /// A closed account's data must not still be answered for: after a
     /// clear every mirror reads as it did before anything arrived. Only the
     /// signaling sequence keeps counting (the test after this one).
@@ -1492,6 +1490,8 @@ mod tests {
         assert_eq!(store.message_caption_length_max(), 2048);
     }
 
+    /// A call consumer's cursor is a sequence number; restarting the count
+    /// would hide every packet until it passed the old cursor again.
     #[test]
     fn the_signaling_sequence_keeps_counting_across_a_clear() {
         let (store, writer) = StoreWriter::for_test();
