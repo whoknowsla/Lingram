@@ -676,6 +676,17 @@ pub struct StoreWriter {
 }
 
 impl StoreWriter {
+    /// A writer over an empty store, and the store, for tests that write the
+    /// way the reducer does and read the way consumers do.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (std::sync::Arc<Store>, StoreWriter) {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        (store, writer)
+    }
+
     /// Stores a chat, its muted flag resolved against its scope: a parsed
     /// chat that follows its scope cannot know whether the scope is muted.
     pub(crate) fn upsert_chat(&self, mut chat: Chat) {
@@ -1057,9 +1068,7 @@ mod tests {
 
     #[test]
     fn chat_folders_are_unknown_until_reported_and_forgotten_on_clear() {
-        let writer = StoreWriter {
-            store: std::sync::Arc::new(Store::default()),
-        };
+        let (_, writer) = StoreWriter::for_test();
         assert_eq!(writer.store.chat_folders(), None);
         writer.set_chat_folders(Vec::new());
         // Reported and empty is an answer, unlike unknown.
@@ -1117,10 +1126,7 @@ mod tests {
 
     #[test]
     fn call_signaling_queue_is_bounded_and_monotonic() {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
+        let (store, writer) = StoreWriter::for_test();
         for value in 0..300_u16 {
             writer.push_call_signal(7, value.to_le_bytes().to_vec());
         }
@@ -1135,21 +1141,16 @@ mod tests {
     /// no write access to it, so every send there is refused.
     #[test]
     fn a_deleted_account_gets_no_message_box() {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
+        let (store, writer) = StoreWriter::for_test();
         writer.upsert_user(User::parse(&serde_json::json!({
             "id": 3,
             "first_name": "",
             "type": {"@type": "userTypeDeleted"},
         })));
-        writer.upsert_chat(Chat::parse(&serde_json::json!({
-            "id": 7,
-            "type": {"@type": "chatTypePrivate", "user_id": 3},
-            "title": "Deleted Account",
-            "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
-        })));
+        writer.upsert_chat(chat_with_person_3(
+            "Deleted Account",
+            serde_json::Value::Null,
+        ));
         let rights = store.send_rights(7);
         assert!(!rights.text);
         assert!(!rights.voice);
@@ -1163,16 +1164,8 @@ mod tests {
     /// recorder: TDLib refuses the note after it has been recorded.
     #[test]
     fn a_person_who_refuses_voice_notes_gets_no_recorder() {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
-        writer.upsert_chat(Chat::parse(&serde_json::json!({
-            "id": 7,
-            "type": {"@type": "chatTypePrivate", "user_id": 3},
-            "title": "Alice",
-            "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
-        })));
+        let (store, writer) = StoreWriter::for_test();
+        writer.upsert_chat(chat_with_person_3("Alice", serde_json::Value::Null));
         assert!(store.send_rights(7).voice);
         assert!(writer.set_refuses_voice_notes(3, true));
         assert!(!writer.set_refuses_voice_notes(3, true));
@@ -1185,19 +1178,8 @@ mod tests {
 
     #[test]
     fn a_blocked_person_gets_no_message_box_and_a_named_reason() {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
-        let chat = |block_list: serde_json::Value| {
-            Chat::parse(&serde_json::json!({
-                "id": 7,
-                "type": {"@type": "chatTypePrivate", "user_id": 3},
-                "title": "Alice",
-                "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
-                "block_list": block_list,
-            }))
-        };
+        let (store, writer) = StoreWriter::for_test();
+        let chat = |block_list| chat_with_person_3("Alice", block_list);
         writer.upsert_chat(chat(serde_json::json!({"@type": "blockListMain"})));
         let rights = store.send_rights(7);
         assert!(!rights.text);
@@ -1229,10 +1211,7 @@ mod tests {
     /// when the scope changes.
     #[test]
     fn a_chat_on_its_default_follows_its_scopes_mute() {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
+        let (store, writer) = StoreWriter::for_test();
         let chat = |id: ChatId, kind: serde_json::Value, follows: bool, mute_for: i64| {
             Chat::parse(&serde_json::json!({
                 "id": id,
@@ -1312,10 +1291,7 @@ mod tests {
 
     #[test]
     fn chat_actions_update_in_place_and_cancel_cleanly() {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
+        let (store, writer) = StoreWriter::for_test();
         let alice = MessageSender::User(1);
         let bob = MessageSender::User(2);
         writer.set_chat_action(7, alice, Some(ChatActionKind::Typing));
@@ -1339,14 +1315,6 @@ mod tests {
         assert!(store.chat_actions(7).is_empty());
     }
 
-    fn writer() -> (std::sync::Arc<Store>, StoreWriter) {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
-        (store, writer)
-    }
-
     fn secret(id: SecretChatId) -> SecretChat {
         SecretChat::parse(&serde_json::json!({
             "id": id,
@@ -1361,7 +1329,7 @@ mod tests {
     /// answer for a reused id afterwards.
     #[test]
     fn clearing_forgets_secret_chats() {
-        let (store, writer) = writer();
+        let (store, writer) = StoreWriter::for_test();
         writer.upsert_secret_chat(secret(5));
         assert!(store.secret_chat(5).is_some());
         writer.clear();
@@ -1372,7 +1340,7 @@ mod tests {
     /// the rest of the session; a call still going keeps its own.
     #[test]
     fn an_ended_call_takes_its_signaling_queue_with_it() {
-        let (store, writer) = writer();
+        let (store, writer) = StoreWriter::for_test();
         let call = |id: CallId, state: &str| {
             Call::parse(&serde_json::json!({
                 "id": id,
@@ -1397,7 +1365,7 @@ mod tests {
     /// would hide every packet until it passed the old cursor again.
     #[test]
     fn the_signaling_sequence_keeps_counting_across_a_clear() {
-        let (store, writer) = writer();
+        let (store, writer) = StoreWriter::for_test();
         let before = writer.push_call_signal(7, vec![1]);
         writer.clear();
         let after = writer.push_call_signal(7, vec![2]);
@@ -1407,7 +1375,7 @@ mod tests {
 
     #[test]
     fn a_notification_resync_is_not_synchronized_until_it_finishes() {
-        let (store, writer) = writer();
+        let (store, writer) = StoreWriter::for_test();
         writer.finish_notification_sync();
         writer.set_notification_group(1, 7, NotificationGroupKind::Messages);
         assert!(store.notifications_synchronized());
@@ -1419,6 +1387,18 @@ mod tests {
         assert!(writer.notification_group(1).is_none());
         writer.finish_notification_sync();
         assert!(store.notifications_synchronized());
+    }
+
+    /// Chat 7 with person 3, whose permissions allow text and voice notes,
+    /// so that only the person and the store decide what may be sent.
+    fn chat_with_person_3(title: &str, block_list: serde_json::Value) -> Chat {
+        Chat::parse(&serde_json::json!({
+            "id": 7,
+            "type": {"@type": "chatTypePrivate", "user_id": 3},
+            "title": title,
+            "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
+            "block_list": block_list,
+        }))
     }
 
     fn private_chat(id: ChatId, user_id: UserId) -> Chat {
@@ -1445,7 +1425,7 @@ mod tests {
     /// and kept right as chats arrive, change and go.
     #[test]
     fn reverse_lookups_follow_every_chat_write() {
-        let (store, writer) = writer();
+        let (store, writer) = StoreWriter::for_test();
         writer.upsert_chat(private_chat(3, 3));
         writer.upsert_chat(secret_chat(-40, 3, 9));
         let mut peers = store.chats_with_peer(3);
@@ -1479,7 +1459,7 @@ mod tests {
     /// every later reader.
     #[test]
     fn a_poisoned_lock_is_still_readable() {
-        let (store, writer) = writer();
+        let (store, writer) = StoreWriter::for_test();
         writer.upsert_chat(private_chat(3, 3));
         let poisoner = std::sync::Arc::clone(&store);
         let _ = std::thread::spawn(move || {
@@ -1494,10 +1474,7 @@ mod tests {
 
     #[test]
     fn notification_sync_distinguishes_an_empty_snapshot_from_not_started() {
-        let store = std::sync::Arc::new(Store::default());
-        let writer = StoreWriter {
-            store: std::sync::Arc::clone(&store),
-        };
+        let (store, writer) = StoreWriter::for_test();
         assert!(!store.notifications_synchronized());
         writer.finish_notification_sync();
         assert!(store.notifications_synchronized());

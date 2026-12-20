@@ -1376,9 +1376,7 @@ mod tests {
     /// answering from it while the object lives.
     #[test]
     fn a_closed_client_forgets_its_cached_messages() {
-        let writer = StoreWriter {
-            store: Arc::new(crate::store::Store::default()),
-        };
+        let (_, writer) = StoreWriter::for_test();
         let messages = std::sync::Mutex::new(MessageCache::default());
         messages
             .lock_unpoisoned()

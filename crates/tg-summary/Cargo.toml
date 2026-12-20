@@ -11,3 +11,8 @@ build = "../../build-support/dev-rpath.rs"
 [dependencies]
 tg-core = { path = "../tg-core" }
 tg-i18n = { path = "../tg-i18n" }
+
+[dev-dependencies]
+# tg-core's shared test constructors (`types::test_message`, `test_chat`,
+# `test_user`), so that a new field is written in one place.
+tg-core = { path = "../tg-core", features = ["test-support"] }

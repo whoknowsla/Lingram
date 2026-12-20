@@ -19,9 +19,10 @@ pub type FileId = i32;
 pub type CallId = i32;
 
 /// One ordinary text message, for the tests of the layers that arrange
-/// messages rather than parse them.
-#[cfg(test)]
-pub(crate) fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: bool) -> Message {
+/// messages rather than parse them. With the `test-support` feature the
+/// crates above use it too, so a new field is added in one place.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: bool) -> Message {
     Message {
         id,
         chat_id: 1,
@@ -43,6 +44,63 @@ pub(crate) fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: b
         forward_origin: None,
         reactions: Vec::new(),
         reply_markup: ReplyMarkup::default(),
+    }
+}
+
+/// A person known only by id and names: not a contact, no username, no
+/// phone number, presence unknown. Tests change the fields they are about
+/// with struct update syntax.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_user(id: UserId, first_name: &str, last_name: &str) -> User {
+    User {
+        id,
+        first_name: first_name.into(),
+        last_name: last_name.into(),
+        phone_number: String::new(),
+        usernames: Vec::new(),
+        kind: UserKind::Regular,
+        is_online: false,
+        presence: UserPresence::Unknown,
+        is_premium: false,
+        is_contact: false,
+        is_mutual_contact: false,
+        reads_all_group_messages: false,
+    }
+}
+
+/// A one-to-one chat with person `id`, in no chat list, with nothing in
+/// it and the default permissions. Tests change the fields they are about
+/// with struct update syntax.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_chat(id: ChatId, title: &str) -> Chat {
+    Chat {
+        action_bar: None,
+        id,
+        kind: ChatKind::Private { user_id: id },
+        supergroup_id: 0,
+        basic_group_id: 0,
+        title: title.into(),
+        photo: None,
+        permissions: Default::default(),
+        positions: Vec::new(),
+        last_message: None,
+        draft: None,
+        unread_count: 0,
+        unread_mention_count: 0,
+        unread_reaction_count: 0,
+        last_read_inbox_message_id: 0,
+        last_read_outbox_message_id: 0,
+        is_marked_as_unread: false,
+        is_muted: false,
+        mute_setting: Default::default(),
+        online_member_count: 0,
+        message_auto_delete_time: 0,
+        can_be_deleted_only_for_self: false,
+        can_be_deleted_for_all_users: false,
+        video_chat: None,
+        block_list: None,
+        can_be_reported: false,
+        view_as_topics: false,
     }
 }
 

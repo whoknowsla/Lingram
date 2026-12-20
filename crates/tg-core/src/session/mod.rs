@@ -1188,9 +1188,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_store_wait_ends_when_the_update_lands() {
-        let writer = StoreWriter {
-            store: Arc::new(Store::default()),
-        };
+        let (_, writer) = StoreWriter::for_test();
         let hub = EventHub::default();
         let events = hub.subscribe(EventFilter::ChatList);
         let waiting = tokio::spawn(store_catch_up(

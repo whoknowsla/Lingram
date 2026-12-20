@@ -3394,30 +3394,15 @@ mod chats_turkish_tests {
     fn turkish_message_row_keeps_the_narration_order() {
         let now = 1_776_000_000;
         let msg = Message {
-            id: 7,
-            chat_id: 1,
-            sender_user_id: Some(5),
-            sender_chat_id: None,
-            via_bot_user_id: None,
-            date: now,
             edit_date: now,
-            is_outgoing: true,
-            is_channel_post: false,
             is_pinned: true,
-            topic: None,
-            reply_info: None,
             reply_to: Some(tg_core::types::ReplyTo {
                 chat_id: 1,
                 message_id: 6,
                 quote_text: String::new(),
             }),
-            sending_state: SendingState::Sent,
             content: MessageContent::Text(tg_core::types::FormattedText::plain("Merhaba")),
-            is_service: false,
-            content_type: "messageText".into(),
-            forward_origin: None,
-            reactions: Vec::new(),
-            reply_markup: Default::default(),
+            ..tg_core::types::test_message(7, now, 5, true)
         };
         let facts = MessageRowFacts {
             sender_name: String::new(),
@@ -3618,7 +3603,7 @@ mod tests {
     }
 
     use super::*;
-    use tg_core::types::{ChatPosition, FormattedText, ReplyTo};
+    use tg_core::types::{FormattedText, ReplyTo};
 
     #[test]
     fn emoji_categories_are_the_eight_named_groups() {
@@ -3698,58 +3683,16 @@ mod tests {
 
     fn text_message(id: i64, text: &str, outgoing: bool) -> Message {
         Message {
-            id,
-            chat_id: 1,
-            sender_user_id: Some(5),
-            sender_chat_id: None,
-            via_bot_user_id: None,
-            date: 1_700_000_000,
-            edit_date: 0,
-            is_outgoing: outgoing,
-            is_channel_post: false,
-            is_pinned: false,
-            topic: None,
-            reply_info: None,
-            reply_to: None,
-            sending_state: SendingState::Sent,
             content: MessageContent::Text(FormattedText::plain(text)),
-            is_service: false,
-            content_type: "messageText".into(),
-            forward_origin: None,
-            reactions: Vec::new(),
-            reply_markup: Default::default(),
+            ..tg_core::types::test_message(id, 1_700_000_000, 5, outgoing)
         }
     }
 
     fn chat(title: &str) -> Chat {
         Chat {
-            action_bar: None,
-            id: 1,
             kind: ChatKind::Private { user_id: 5 },
-            supergroup_id: 0,
-            basic_group_id: 0,
-            title: title.into(),
-            photo: None,
-            permissions: Default::default(),
-            positions: Vec::<ChatPosition>::new(),
             last_message: Some(text_message(9, "hello there", false)),
-            draft: None,
-            unread_count: 0,
-            unread_mention_count: 0,
-            unread_reaction_count: 0,
-            last_read_inbox_message_id: 0,
-            last_read_outbox_message_id: 0,
-            is_marked_as_unread: false,
-            is_muted: false,
-            mute_setting: Default::default(),
-            online_member_count: 0,
-            message_auto_delete_time: 0,
-            can_be_deleted_only_for_self: false,
-            can_be_deleted_for_all_users: false,
-            video_chat: None,
-            block_list: None,
-            can_be_reported: false,
-            view_as_topics: false,
+            ..tg_core::types::test_chat(1, title)
         }
     }
 
@@ -4160,28 +4103,14 @@ mod tests {
     #[test]
     fn profile_rows_omit_private_empty_fields() {
         let profile = ChatProfile {
-            title: "Alice".into(),
-            kind: ChatKind::Private { user_id: 5 },
             user_kind: Some(UserKind::Regular),
-            is_saved_messages: false,
             username: "alice".into(),
-            phone_number: String::new(),
             about: "Hello".into(),
             presence: Some(UserPresence::Online),
             is_premium: true,
-            member_count: None,
-            invite_link: String::new(),
-            message_auto_delete_time: 0,
-            secret_chat: None,
             can_set_auto_delete: true,
-            can_edit: false,
-            can_get_members: false,
             can_block: true,
-            is_blocked: false,
-            can_report: false,
-            can_read_event_log: false,
-            supergroup_id: 0,
-            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
+            ..ChatProfile::bare(0, ChatKind::Private { user_id: 5 }, "Alice".into())
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name);
@@ -4200,28 +4129,12 @@ mod tests {
     #[test]
     fn the_identifiers_worth_passing_on_are_the_copyable_rows() {
         let profile = ChatProfile {
-            title: "News".into(),
-            kind: ChatKind::Supergroup { is_channel: true },
-            user_kind: None,
-            is_saved_messages: false,
             username: "@news".into(),
-            phone_number: String::new(),
             about: "Daily".into(),
-            presence: None,
-            is_premium: false,
             member_count: Some(3),
             invite_link: "https://t.me/+abc".into(),
-            message_auto_delete_time: 0,
-            secret_chat: None,
-            can_set_auto_delete: false,
-            can_edit: false,
             can_get_members: true,
-            can_block: false,
-            is_blocked: false,
-            can_report: false,
-            can_read_event_log: false,
-            supergroup_id: 0,
-            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
+            ..ChatProfile::bare(0, ChatKind::Supergroup { is_channel: true }, "News".into())
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
@@ -5271,28 +5184,9 @@ mod tests {
     #[test]
     fn a_nameless_profile_still_has_something_to_call_it() {
         let mut profile = ChatProfile {
-            title: String::new(),
-            kind: ChatKind::Private { user_id: 5 },
             user_kind: Some(UserKind::Deleted),
-            is_saved_messages: false,
-            username: String::new(),
-            phone_number: String::new(),
-            about: String::new(),
-            presence: None,
-            is_premium: false,
-            member_count: None,
-            invite_link: String::new(),
-            message_auto_delete_time: 0,
-            secret_chat: None,
-            can_set_auto_delete: false,
-            can_edit: false,
-            can_get_members: false,
             can_block: true,
-            is_blocked: false,
-            can_report: false,
-            can_read_event_log: false,
-            supergroup_id: 0,
-            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
+            ..ChatProfile::bare(0, ChatKind::Private { user_id: 5 }, String::new())
         };
         assert_eq!(profile_display_title(&profile), "Deleted account");
         profile.title = "  Alice  ".to_owned();
@@ -6085,7 +5979,7 @@ mod moderation_summary_tests {
     use super::*;
     use tg_core::types::{ChatAdministratorRights, ChatPermissions};
 
-    fn event(action: ChatEventAction) -> ChatEvent {
+    pub(super) fn event(action: ChatEventAction) -> ChatEvent {
         ChatEvent {
             id: 1,
             date: 0,
@@ -6518,7 +6412,7 @@ mod topic_summary_tests {
     use super::*;
     use tg_core::types::{ForumTopicIcon, ForumTopicInfo};
 
-    fn topic(name: &str) -> ForumTopic {
+    pub(super) fn topic(name: &str) -> ForumTopic {
         ForumTopic {
             info: ForumTopicInfo {
                 chat_id: 1,
@@ -6629,14 +6523,7 @@ mod admin_turkish_tests {
     use super::*;
     use tg_core::types::ChatAdministratorRights;
 
-    fn event(action: ChatEventAction) -> ChatEvent {
-        ChatEvent {
-            id: 1,
-            date: 0,
-            member_id: Some(MessageSender::User(7)),
-            action,
-        }
-    }
+    use super::moderation_summary_tests::event;
 
     #[test]
     fn a_named_member_stands_alone_and_an_unknown_one_gets_its_own_sentence() {
@@ -6762,30 +6649,11 @@ mod admin_turkish_tests {
     #[test]
     fn a_topic_row_reads_in_turkish_with_its_counts() {
         tg_i18n::with_language("tr", || {
-            let mut row = ForumTopic {
-                info: tg_core::types::ForumTopicInfo {
-                    chat_id: 1,
-                    id: 2,
-                    name: String::new(),
-                    icon: tg_core::types::ForumTopicIcon::default(),
-                    creation_date: 0,
-                    creator_id: None,
-                    is_general: true,
-                    is_outgoing: false,
-                    is_closed: true,
-                    is_hidden: false,
-                },
-                last_message: None,
-                order: 0,
-                is_pinned: false,
-                unread_count: 4,
-                unread_mention_count: 2,
-                unread_reaction_count: 0,
-                unread_poll_vote_count: 0,
-                last_read_inbox_message_id: 0,
-                is_muted: false,
-                draft: None,
-            };
+            let mut row = super::topic_summary_tests::topic("");
+            row.info.is_general = true;
+            row.info.is_closed = true;
+            row.unread_count = 4;
+            row.unread_mention_count = 2;
             assert_eq!(
                 topic_row_label(&row),
                 "Genel, kapalı, sizden bahseden 2 mesaj, 4 okunmamış"
