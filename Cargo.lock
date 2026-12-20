@@ -2259,6 +2259,7 @@ dependencies = [
  "serde",
  "serde_json",
  "td-client",
+ "tg-core",
  "tg-i18n",
  "thiserror",
  "tokio",
