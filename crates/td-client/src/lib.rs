@@ -711,8 +711,20 @@ mod tests {
         assert_eq!(log_stream()["@type"], "logStreamEmpty");
         assert_eq!(verbosity(), 0);
 
-        let directory = std::env::temp_dir().join(format!("td-client-log-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("log directory");
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let scratch = RemoveOnDrop(
+            std::env::temp_dir().join(format!("td-client-log-{}-{nanos}", std::process::id())),
+        );
+        let directory = &scratch.0;
+        std::fs::create_dir_all(directory).expect("log directory");
         init_logging(directory.join("tdlib.log").to_str().expect("UTF-8"), 1);
         assert_eq!(log_stream()["@type"], "logStreamFile");
         assert_eq!(verbosity(), 1);
@@ -730,8 +742,6 @@ mod tests {
         init_logging(directory.join("tdlib.log").to_str().expect("UTF-8"), -1);
         assert_eq!(log_stream()["@type"], "logStreamEmpty");
         assert_eq!(verbosity(), 0);
-
-        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
