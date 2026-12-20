@@ -706,6 +706,15 @@ mod tests {
             decide_navigation(p, "file:///tmp/x", true),
             Navigation::Refuse
         );
+        // An article makes no blob documents of its own; a mini app may.
+        assert_eq!(
+            decide_navigation(p, "blob:https://example.com/1", true),
+            Navigation::Refuse
+        );
+        assert_eq!(
+            decide_navigation(WebPurpose::MiniApp, "blob:https://example.com/1", false),
+            Navigation::Allow
+        );
         assert!(!p.hardening().javascript);
         assert!(p
             .content_security_policy()
@@ -797,6 +806,63 @@ mod tests {
         assert!(parse_bridge(&huge).is_none());
     }
 
+    /// The limits hold to the byte: a message of exactly the most is read,
+    /// one byte more is not; a name of 64 characters is a name, 65 is not;
+    /// and data sent as an object is kept as one.
+    #[test]
+    fn bridge_limits_hold_to_the_byte() {
+        let sized = |length: usize| {
+            let message = format!(r#"["x","{}"]"#, "a".repeat(length - 8));
+            assert_eq!(message.len(), length);
+            message
+        };
+        assert!(parse_bridge(&sized(MAX_BRIDGE_MESSAGE)).is_some());
+        assert!(parse_bridge(&sized(MAX_BRIDGE_MESSAGE + 1)).is_none());
+        let named = |length: usize| format!(r#"["{}",""]"#, "n".repeat(length));
+        assert!(parse_bridge(&named(64)).is_some());
+        assert!(parse_bridge(&named(65)).is_none());
+        let object = parse_bridge(r#"["web_app_ready",{"a":1}]"#).expect("an object");
+        assert_eq!(object.data, serde_json::json!({"a": 1}));
+    }
+
+    /// The relay's own script refuses what the reader would: the two must
+    /// agree, or a message the page was allowed to send is dropped here, or
+    /// one larger than this reads is posted at all.
+    #[test]
+    fn the_relay_script_and_its_reader_share_their_limits() {
+        assert_eq!(MAX_BRIDGE_MESSAGE, 256 * 1024);
+        assert_eq!(MAX_RELAY_SOURCE, 8 * 1024);
+        assert!(WORLD_RELAY.contains(&format!("message.length <= {MAX_BRIDGE_MESSAGE}")));
+        assert!(WORLD_RELAY.contains(&format!("source.length <= {MAX_RELAY_SOURCE}")));
+    }
+
+    /// The envelope is read up to the largest message from the longest
+    /// address, with room for its punctuation, and no further; an address
+    /// one byte too long is refused on its own.
+    #[test]
+    fn a_relayed_message_is_read_at_its_largest_and_refused_past_it() {
+        let limit = MAX_BRIDGE_MESSAGE + MAX_RELAY_SOURCE + 64;
+        let document = "d".repeat(MAX_RELAY_SOURCE);
+        // A bridge message of the most a page may send, as a JSON string.
+        let message = serde_json::to_string(&format!(
+            r#"["x","{}"]"#,
+            "a".repeat(MAX_BRIDGE_MESSAGE - 8)
+        ))
+        .expect("a string");
+        let envelope =
+            |padding: usize| format!(r#"["{document}",true,{message}{}]"#, " ".repeat(padding));
+        let shortest = envelope(0).len();
+        assert!(shortest <= limit, "{shortest}");
+        let at_limit = envelope(limit - shortest);
+        assert_eq!(at_limit.len(), limit);
+        assert!(parse_relay(&at_limit).is_some());
+        assert!(parse_relay(&envelope(limit - shortest + 1)).is_none());
+        let too_long = format!(r#"["{document}d",null,"[\"x\",\"\"]"]"#);
+        assert!(parse_relay(&too_long).is_none());
+        let longest = format!(r#"["{document}",null,"[\"x\",\"\"]"]"#);
+        assert!(parse_relay(&longest).is_some());
+    }
+
     #[test]
     fn an_event_script_carries_its_text_only_as_json() {
         let script = receive_event_script(
@@ -829,6 +895,7 @@ mod tests {
         assert_eq!(submitted.data.as_str(), r#"{"token":"tok_1"}"#);
         assert_eq!(submitted.title, "Visa *4242");
         assert!(!format!("{submitted:?}").contains("tok_1"));
+        assert!(format!("{submitted:?}").contains("<redacted>"));
         let none = parse_bridge(r#"["payment_form_submit","{\"title\":\"x\"}"]"#).unwrap();
         assert!(payment_form_submit(&none).is_none());
         let other = parse_bridge(r#"["web_app_close",""]"#).unwrap();
