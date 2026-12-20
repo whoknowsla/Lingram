@@ -2753,7 +2753,7 @@ mod tests {
     /// At the cap the entry disappears rather than staying and failing, so
     /// there is nothing to find that cannot work.
     #[test]
-    fn add_account_is_absent_at_the_cap() {
+    fn add_account_is_absent_when_none_can_be_added() {
         let menu = gio::Menu::new();
         let full: Vec<AccountRecord> = (0..MAX_ACCOUNTS as u32)
             .map(|id| account(id, &format!("Account {id}")))

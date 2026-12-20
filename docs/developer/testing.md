@@ -180,8 +180,10 @@ with `--ignored`. They fall into four groups:
   NTgCalls, as its call coordinators do.
 - **Optional runtime tests** that need libmpv (`mpv.rs`, one of them also a
   display) or initialise GStreamer (`voice.rs`).
-- **Native media diagnostics** that initialise the installed NTgCalls engine
-  or print this machine's real call devices (`call_native.rs`).
+- **Machine diagnostics** that initialise the installed NTgCalls engine or
+  print this machine's real call devices (`call_native.rs`), or check the
+  sound devices this machine offers in Settings (`audio.rs`). Their outcome
+  depends on the hardware, and on a machine with none they check nothing.
 - **Web engine tests** that need WebKitGTK 6.0, a display and a session
   bus: `webkit.rs` reads back the hardening of a view, and
   `web_window_live_tests.rs` drives the real web window against a loopback

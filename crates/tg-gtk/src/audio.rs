@@ -749,6 +749,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "diagnostic: reads this machine's audio devices"]
     fn every_offered_device_carries_an_id_that_can_be_persisted() {
         // A device without a stable id would be listed in Settings and then
         // fail to come back after a restart. Tolerant of a machine with no

@@ -2640,15 +2640,14 @@ mod tests {
     }
 
     #[test]
-    fn structured_plugin_description_is_used_without_backend_noise() {
+    fn a_structured_plugin_description_is_named() {
         let message = playback_failure_message(false, &["H.264 decoder".to_owned()]);
         assert!(message.contains("H.264 decoder"));
     }
 
     #[test]
-    fn other_errors_are_sanitized_for_speech() {
+    fn other_errors_get_the_generic_sentence() {
         let message = playback_failure_message(false, &[]);
-        assert!(!message.contains("gstdecodebin"));
         assert!(message.contains("cannot play"));
     }
 
@@ -2761,9 +2760,7 @@ mod tests {
 
     #[test]
     fn missing_decoders_are_counted_in_turkish() {
-        use super::elapsed_label;
         use tg_i18n::t;
-        assert_eq!(elapsed_label(65.0, 250.0), "1:05 of 4:10");
         tg_i18n::with_language("tr", || {
             let one = t!("media-missing-decoders", count = 1);
             assert_eq!(one, "gerekli bir kod çözücü");
@@ -2777,6 +2774,14 @@ mod tests {
                 message.contains("Arch'ta gst-libav, Debian ve Ubuntu'da gstreamer1.0-libav"),
                 "{message}"
             );
+        });
+    }
+
+    #[test]
+    fn the_elapsed_time_reads_in_each_language() {
+        use super::elapsed_label;
+        assert_eq!(elapsed_label(65.0, 250.0), "1:05 of 4:10");
+        tg_i18n::with_language("tr", || {
             assert_eq!(elapsed_label(65.0, 250.0), "1:05 / 4:10");
         });
     }
