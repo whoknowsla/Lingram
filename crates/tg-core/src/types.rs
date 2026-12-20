@@ -4832,6 +4832,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_chat_with_oneself_is_saved_messages() {
+        let with = |kind: ChatKind| Chat {
+            kind,
+            ..test_chat(5, "x")
+        };
+        assert!(with(ChatKind::Private { user_id: 5 }).is_saved_messages(5));
+        assert!(!with(ChatKind::Private { user_id: 6 }).is_saved_messages(5));
+        // Before the account's own id is known, nothing is.
+        assert!(!with(ChatKind::Private { user_id: 0 }).is_saved_messages(0));
+        assert!(!with(ChatKind::BasicGroup).is_saved_messages(5));
+    }
+
+    #[test]
     fn a_list_is_read_item_by_item_and_anything_else_is_empty() {
         let numbers = |v: &Value| parse_list(v, |item| item.as_i64().unwrap_or(0));
         assert_eq!(numbers(&json!([1, 2, 3])), [1, 2, 3]);

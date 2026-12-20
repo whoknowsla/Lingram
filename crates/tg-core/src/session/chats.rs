@@ -514,7 +514,7 @@ impl Session {
     /// title, keeping raw TDLib objects below the GTK boundary.
     pub async fn chat_profile(&self, chat_id: ChatId) -> TdResult<ChatProfile> {
         let chat = self.chat_or_fetch(chat_id).await?;
-        let is_saved_messages = is_saved_messages(chat.kind, self.store.my_id());
+        let is_saved_messages = chat.is_saved_messages(self.store.my_id());
         // Needs the member status, the peer and the secret chat's state,
         // which the profile itself does not carry.
         let can_set_auto_delete = crate::permissions::can_change_auto_delete(
@@ -924,17 +924,6 @@ fn has_sensitive_content(object: &Value) -> bool {
 /// `user` is the person behind a user member, when TDLib could describe
 /// them; `chat_title` names a chat that is a member, posting as itself. A
 /// member TDLib sent no sender for is left out (`None`).
-/// Whether a chat is the account's own Saved Messages: a one-to-one chat
-/// with itself, once the account's own id is known.
-fn is_saved_messages(kind: ChatKind, my_id: UserId) -> bool {
-    match kind {
-        ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
-            user_id != 0 && user_id == my_id
-        }
-        _ => false,
-    }
-}
-
 pub(crate) fn member_entry(
     raw: &Value,
     user: Option<User>,
@@ -1231,15 +1220,6 @@ mod tests {
         let named = crate::types::test_user(7, "Ada", "");
         let entry = member_entry(&raw, Some(named), |_| None).expect("a user member");
         assert_eq!(entry.name, "Ada");
-    }
-
-    #[test]
-    fn only_a_chat_with_oneself_is_saved_messages() {
-        assert!(is_saved_messages(ChatKind::Private { user_id: 5 }, 5));
-        assert!(!is_saved_messages(ChatKind::Private { user_id: 6 }, 5));
-        // Before the account's own id is known, nothing is.
-        assert!(!is_saved_messages(ChatKind::Private { user_id: 0 }, 0));
-        assert!(!is_saved_messages(ChatKind::BasicGroup, 5));
     }
 
     /// Who may answer join requests gets the entry even when counting them
