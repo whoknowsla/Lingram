@@ -1461,6 +1461,73 @@ mod tests {
         );
     }
 
+    /// Every permission counts on its own: withdrawing any single one of
+    /// what the chat grants is a restriction, not an ordinary member.
+    #[test]
+    fn withdrawing_any_one_permission_is_a_restriction() {
+        let chat = ChatPermissions::ALL;
+        let withdraw: [fn(&mut ChatPermissions); 16] = [
+            |p| p.can_send_basic_messages = false,
+            |p| p.can_send_audios = false,
+            |p| p.can_send_documents = false,
+            |p| p.can_send_photos = false,
+            |p| p.can_send_videos = false,
+            |p| p.can_send_video_notes = false,
+            |p| p.can_send_voice_notes = false,
+            |p| p.can_send_polls = false,
+            |p| p.can_send_other_messages = false,
+            |p| p.can_add_link_previews = false,
+            |p| p.can_react_to_messages = false,
+            |p| p.can_edit_tag = false,
+            |p| p.can_change_info = false,
+            |p| p.can_invite_users = false,
+            |p| p.can_pin_messages = false,
+            |p| p.can_create_topics = false,
+        ];
+        assert_eq!(
+            restriction_status(chat, chat, 0, true),
+            ChatMemberStatus::Member
+        );
+        for (field, take) in withdraw.iter().enumerate() {
+            let mut chosen = chat;
+            take(&mut chosen);
+            assert!(
+                matches!(
+                    restriction_status(chat, chosen, 0, true),
+                    ChatMemberStatus::Restricted { permissions, .. } if permissions == chosen
+                ),
+                "permission {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restricted_member_is_in_the_chat_only_if_their_status_says_so() {
+        let restricted = |is_member| ChatMemberStatus::Restricted {
+            is_member,
+            restricted_until_date: 0,
+            permissions: ChatPermissions::NONE,
+        };
+        assert!(restriction_is_member(restricted(true)));
+        assert!(!restriction_is_member(restricted(false)));
+        assert!(!restriction_is_member(ChatMemberStatus::Left));
+        assert!(restriction_is_member(ChatMemberStatus::Member));
+    }
+
+    /// Opening a private chat is offered for another person only: not for
+    /// one's own row, and not for a chat posting as itself.
+    #[test]
+    fn only_another_person_can_be_messaged_from_the_members_list() {
+        let offers_chat = |member_user_id| {
+            let mut c = context(GROUP, ChatMemberStatus::OWNER, ChatMemberStatus::Member);
+            c.member_user_id = member_user_id;
+            MenuEntry::actions(&member_menu(&c)).contains(&MemberAction::OpenChat)
+        };
+        assert!(offers_chat(THEM));
+        assert!(!offers_chat(ME));
+        assert!(!offers_chat(0));
+    }
+
     #[test]
     fn restricting_somebody_never_adds_them_to_the_chat() {
         let defaults = ChatPermissions::default();
@@ -1661,6 +1728,15 @@ mod tests {
         let extras = delete_extras(&GROUP, restricted, true, false);
         assert!(extras.ban);
         assert!(!extras.delete_all && !extras.report_spam);
+        // One who may delete but not ban is no moderator: neither.
+        let deleter = admin(ChatAdministratorRights {
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        });
+        assert_eq!(
+            delete_extras(&GROUP, deleter, true, false),
+            DeleteExtras::default()
+        );
     }
 
     #[test]
