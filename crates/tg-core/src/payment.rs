@@ -2060,6 +2060,55 @@ mod tests {
         );
     }
 
+    /// A shipping address names its country by two letters and is
+    /// complete down to the postal code; the first missing part is named.
+    #[test]
+    fn a_shipping_address_needs_a_two_letter_country_and_every_line() {
+        let invoice = invoice_needing(false, false, false, true);
+        let whole = Address {
+            country_code: "TR".into(),
+            state: String::new(),
+            city: "Izmir".into(),
+            street_line1: "Kordon 1".into(),
+            street_line2: String::new(),
+            postal_code: "35000".into(),
+        };
+        let problem = |address: Address| {
+            order_problem(
+                &OrderInfo {
+                    shipping_address: Some(address),
+                    ..OrderInfo::default()
+                },
+                &invoice,
+            )
+        };
+        assert_eq!(problem(whole.clone()), None);
+        for country in ["", "T", "TUR", "T1", "  "] {
+            assert_eq!(
+                problem(Address {
+                    country_code: country.into(),
+                    ..whole.clone()
+                }),
+                Some(OrderProblem::Country),
+                "{country:?}"
+            );
+        }
+        let without = |change: fn(&mut Address)| {
+            let mut address = whole.clone();
+            change(&mut address);
+            problem(address)
+        };
+        assert_eq!(without(|a| a.city = " ".into()), Some(OrderProblem::City));
+        assert_eq!(
+            without(|a| a.street_line1.clear()),
+            Some(OrderProblem::Street)
+        );
+        assert_eq!(
+            without(|a| a.postal_code.clear()),
+            Some(OrderProblem::PostalCode)
+        );
+    }
+
     #[test]
     fn an_e_mail_address_needs_a_local_part_and_a_domain() {
         let invoice = invoice_needing(false, false, true, false);
