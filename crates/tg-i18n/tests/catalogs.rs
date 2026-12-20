@@ -22,6 +22,9 @@ type Messages = BTreeMap<String, BTreeSet<String>>;
 
 struct Parsed {
     variables: BTreeSet<String>,
+    /// The variables whose value appears in the text: all of them but those
+    /// read only to choose a variant (a plural selector).
+    shown: BTreeSet<String>,
     references: BTreeSet<String>,
 }
 
@@ -31,13 +34,30 @@ fn catalogs() -> &'static [(&'static str, Messages)] {
     static CATALOGS: LazyLock<Vec<(&'static str, Messages)>> = LazyLock::new(|| {
         tg_i18n::sources()
             .iter()
-            .map(|(code, files)| (*code, messages(code, files)))
+            .map(|(code, files)| (*code, messages(code, files, |parsed| &parsed.variables)))
             .collect()
     });
     &CATALOGS
 }
 
-fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
+/// Every language's messages and the variables whose value each shows.
+fn shown_catalogs() -> &'static [(&'static str, Messages)] {
+    static SHOWN: LazyLock<Vec<(&'static str, Messages)>> = LazyLock::new(|| {
+        tg_i18n::sources()
+            .iter()
+            .map(|(code, files)| (*code, messages(code, files, |parsed| &parsed.shown)))
+            .collect()
+    });
+    &SHOWN
+}
+
+/// A language's messages, each with the variables `which` picks from what
+/// it and the messages it refers to read.
+fn messages(
+    code: &str,
+    files: &[(&str, &str)],
+    which: fn(&Parsed) -> &BTreeSet<String>,
+) -> Messages {
     let mut parsed: BTreeMap<String, Parsed> = BTreeMap::new();
     for (name, source) in files {
         let resource = fluent_syntax::parser::parse(*source)
@@ -55,6 +75,7 @@ fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
                     );
                     let mut found = Parsed {
                         variables: BTreeSet::new(),
+                        shown: BTreeSet::new(),
                         references: BTreeSet::new(),
                     };
                     let value = message
@@ -87,7 +108,7 @@ fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
                 let found = parsed
                     .get(next)
                     .unwrap_or_else(|| panic!("{code}: {id} refers to missing {next}"));
-                variables.extend(found.variables.iter().cloned());
+                variables.extend(which(found).iter().cloned());
                 stack.extend(found.references.iter().map(String::as_str));
             }
             (id.clone(), variables)
@@ -98,33 +119,38 @@ fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
 fn walk_pattern(pattern: &ast::Pattern<&str>, found: &mut Parsed) {
     for element in &pattern.elements {
         if let ast::PatternElement::Placeable { expression } = element {
-            walk_expression(expression, found);
+            walk_expression(expression, found, true);
         }
     }
 }
 
-fn walk_expression(expression: &ast::Expression<&str>, found: &mut Parsed) {
+/// `shown` is false inside a selector, whose value chooses a variant and is
+/// not itself part of the text.
+fn walk_expression(expression: &ast::Expression<&str>, found: &mut Parsed, shown: bool) {
     match expression {
         ast::Expression::Select { selector, variants } => {
-            walk_inline(selector, found);
+            walk_inline(selector, found, false);
             for variant in variants {
                 walk_pattern(&variant.value, found);
             }
         }
-        ast::Expression::Inline(inline) => walk_inline(inline, found),
+        ast::Expression::Inline(inline) => walk_inline(inline, found, shown),
     }
 }
 
-fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed) {
+fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed, shown: bool) {
     match inline {
         ast::InlineExpression::VariableReference { id } => {
             found.variables.insert(id.name.to_owned());
+            if shown {
+                found.shown.insert(id.name.to_owned());
+            }
         }
         ast::InlineExpression::MessageReference { id, .. } => {
             found.references.insert(id.name.to_owned());
         }
         ast::InlineExpression::FunctionReference { arguments, .. } => {
-            walk_arguments(arguments, found)
+            walk_arguments(arguments, found, shown)
         }
         // A term's own variables are the named arguments it is given, which
         // Fluent only accepts as literals; but its positional arguments are
@@ -132,8 +158,10 @@ fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed) {
         ast::InlineExpression::TermReference {
             arguments: Some(arguments),
             ..
-        } => walk_arguments(arguments, found),
-        ast::InlineExpression::Placeable { expression } => walk_expression(expression, found),
+        } => walk_arguments(arguments, found, shown),
+        ast::InlineExpression::Placeable { expression } => {
+            walk_expression(expression, found, shown)
+        }
         ast::InlineExpression::TermReference {
             arguments: None, ..
         }
@@ -142,12 +170,12 @@ fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed) {
     }
 }
 
-fn walk_arguments(arguments: &ast::CallArguments<&str>, found: &mut Parsed) {
+fn walk_arguments(arguments: &ast::CallArguments<&str>, found: &mut Parsed, shown: bool) {
     for argument in &arguments.positional {
-        walk_inline(argument, found);
+        walk_inline(argument, found, shown);
     }
     for named in &arguments.named {
-        walk_inline(&named.value, found);
+        walk_inline(&named.value, found, shown);
     }
 }
 
@@ -184,6 +212,57 @@ fn every_language_translates_every_english_message() {
             "{code} has messages English does not: {extra:?}"
         );
     }
+}
+
+/// A translation shows every value English shows. A Turkish message that
+/// dropped `{ $error }` would hide the reason TDLib gave, and every other
+/// test would pass: the call still hands the variable over. A variable
+/// English reads only to choose a form (a plural selector) may go unread.
+#[test]
+fn every_translation_shows_what_english_shows() {
+    let shown = shown_catalogs();
+    let (code, english) = &shown[0];
+    assert_eq!(*code, "en", "the first catalog must be English");
+    for (code, read) in &catalogs()[1..] {
+        let dropped: Vec<String> = english
+            .iter()
+            .flat_map(|(id, variables)| {
+                let translated = read.get(id);
+                variables
+                    .iter()
+                    .filter(move |variable| {
+                        !translated.is_some_and(|read| read.contains(*variable))
+                    })
+                    .map(move |variable| format!("{id}: ${variable}"))
+            })
+            .collect();
+        assert!(
+            dropped.is_empty(),
+            "{code} drops values English shows: {dropped:?}"
+        );
+    }
+}
+
+/// The check above, on a value against a selector: `$count` is shown once
+/// it appears in a variant, and a selector alone shows nothing.
+#[test]
+fn a_selector_alone_shows_no_value() {
+    let source = "\
+shown = { $count ->
+    [one] one file
+   *[other] { NUMBER($count) } files
+}
+chosen = { $count ->
+    [one] a file
+   *[other] files
+}
+named = Saved to { $path }
+";
+    let messages = messages("test", &[("test.ftl", source)], |parsed| &parsed.shown);
+    let shown = |id: &str| messages[id].iter().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(shown("shown"), ["count"]);
+    assert!(shown("chosen").is_empty());
+    assert_eq!(shown("named"), ["path"]);
 }
 
 #[test]
