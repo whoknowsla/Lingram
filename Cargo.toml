@@ -90,3 +90,10 @@ opt-level = 2
 inherits = "release"
 debug = 1
 strip = "none"
+
+# Mutation testing (`cargo mutants`, configured in `.cargo/mutants.toml`)
+# rebuilds the tests once per mutant. Without debug information each of those
+# builds is much faster, and a mutant's failing test needs no debugger.
+[profile.mutants]
+inherits = "test"
+debug = "none"

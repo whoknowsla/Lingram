@@ -32,3 +32,7 @@ CLAUDE.local.md
 
 # Python bytecode the release tools' tests leave behind.
 __pycache__/
+
+# cargo-mutants' default output, when it is run without --output.
+/mutants.out/
+/mutants.out.old/

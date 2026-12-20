@@ -1,8 +1,9 @@
 # Testing
 
 This page describes how Lingram is tested: where the tests are, how to run
-all of them or one, the diagnostics that are ignored by default and why they
-take a process-wide lock, the display tests, the deterministic accessibility
+all of them or one, how to measure coverage and run mutation testing, the
+diagnostics that are ignored by default and why they take a process-wide
+lock, the display tests, the deterministic accessibility
 check, what CI runs, how to use Telegram's test data centre, and what no
 automated test can prove.
 
@@ -50,6 +51,56 @@ cargo test -p tg-gtk -- --ignored widgets::           # ignored tests matching a
 The filter is a substring of the test's path, such as
 `history::tests::attach_flags_follow_900s_rule`; a module name followed by
 `::` selects that module's tests.
+
+## Coverage
+
+`scripts/coverage.sh [OUTDIR]` builds every test with
+`-C instrument-coverage` into its own target directory (`OUTDIR/target`,
+default `target/coverage/target`), runs `cargo test --workspace`, and
+writes a per-file report (`OUTDIR/report.txt`) and an lcov file
+(`OUTDIR/lcov.info`) for an editor or `genhtml`. It prints the lines and
+regions covered per crate.
+
+It needs `llvm-profdata` and `llvm-cov` from an LLVM that reads rustc's
+profile format: `rustup component add llvm-tools` installs matching ones,
+or `LLVM_PROFDATA` and `LLVM_COV` can name others (a distribution's LLVM
+that is newer than rustc's often cannot read the profiles).
+
+The inline `mod tests` modules are counted as code, so the percentages are
+for comparing one run with another, not absolute. tg-gtk's figure is low
+because its widgets are exercised by the display tests and the AT-SPI
+check, neither of which this script runs. No CI job measures coverage and
+there is no threshold: a number to reach invites tests written for the
+number.
+
+## Mutation testing
+
+[cargo-mutants](https://mutants.rs) changes the code one small edit at a
+time (a condition inverted, a return value replaced, an operator swapped)
+and runs that package's tests against each edit. An edit that no test
+notices is *missed*: the tests do not check what that code decides.
+`.cargo/mutants.toml` limits it to the four crates without GTK and builds
+with the `mutants` profile from `Cargo.toml` (the test profile without
+debug information).
+
+```sh
+cargo install --locked cargo-mutants
+export TDJSON_LIB_DIR="$PWD/third_party/td/tdlib-install/lib"
+cargo mutants --list | wc -l                       # how many mutants there are
+cargo mutants -j 6 --output /tmp/lingram-mutants   # all of them: hours
+cargo mutants -j 6 --output /tmp/lingram-mutants --iterate   # retest only what was missed
+cargo mutants -f crates/tg-core/src/permissions.rs --re 'send_rights'  # one function
+```
+
+`TDJSON_LIB_DIR` is needed because cargo-mutants builds in copies of the
+tree that leave out what `.gitignore` names, `third_party/` included. The
+results are in `OUTPUT/mutants.out/`: `missed.txt` lists the surviving
+edits, `caught.txt` the ones a test noticed. A new test for a missed
+mutant is proven by running the `-f … --re …` line again and seeing it
+reported as caught. Some mutants are equivalent (the edit changes nothing
+observable, such as a capacity hint), and those are left missed.
+
+No CI job runs it: a full run takes hours.
 
 ## Ignored diagnostics and process globals
 

@@ -1,0 +1,32 @@
+# Mutation testing: `cargo mutants` changes the code one small edit at a time
+# (a condition inverted, a return value replaced) and runs the tests; an edit
+# no test notices is a "missed" mutant, a gap in what the tests check.
+# docs/developer/testing.md, "Mutation testing", says how to run it.
+#
+# The four crates without GTK hold the decisions and the words; tg-gtk's
+# mutants mostly survive only because its widgets need a display, so it is
+# left out.
+examine_globs = [
+    "crates/tg-core/src/**",
+    "crates/tg-summary/src/**",
+    "crates/td-client/src/**",
+    "crates/tg-i18n/src/**",
+]
+exclude_globs = ["crates/tg-gtk/**", "build-support/**"]
+
+# Each mutant is tested by its own package's tests. The copies cargo-mutants
+# builds in leave out what `.gitignore` names, `third_party/` (TDLib) among
+# them, so TDLib is found through TDJSON_LIB_DIR
+# (build-support/tdjson.rs), which the command line sets.
+test_workspace = false
+gitignore = true
+
+# A mutant that turns a loop endless must time out, not hang the run; the
+# suite's own time is short, so the floor below decides.
+timeout_multiplier = 3.0
+
+# Lints that deny would make a mutant fail to build instead of being tested.
+cap_lints = true
+
+# Cargo.toml's `mutants` profile: the test profile without debug information.
+profile = "mutants"
