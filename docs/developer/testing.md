@@ -1,11 +1,11 @@
 # Testing
 
-This page describes how Lingram is tested: where the tests are, how to run
-all of them or one, how to measure coverage and run mutation testing, the
-diagnostics that are ignored by default and why they take a process-wide
-lock, the display tests, the deterministic accessibility
-check, what CI runs, how to use Telegram's test data centre, and what no
-automated test can prove.
+This page describes how Lingram is tested: where the tests are, the
+isolation rules every test follows, how to run all of them or one, how to
+measure coverage and run mutation testing, the diagnostics that are ignored
+by default and why they take a process-wide lock, the display tests, the
+deterministic accessibility check, what CI runs, how to use Telegram's test
+data centre, and what no automated test can prove.
 
 ## Where the tests are
 
@@ -34,6 +34,48 @@ Tests that need private scratch files use `tg_core::private_files::Scratch`,
 an owner-only directory with a random name that is removed when dropped.
 Other crates' tests get it through `tg-core`'s `test-support` feature, which
 `tg-gtk` enables only as a dev-dependency.
+
+## Isolation rules
+
+Cargo runs a binary's tests in parallel threads, developers and coverage
+builds run whole suites side by side, and CI runs them on a clean machine
+with an empty home. A test that passes only alone, only from one directory
+or only on its author's machine reports nothing. So every test:
+
+- writes only into a directory of its own: `Scratch` in tg-core and the
+  crates above it; in tg-i18n and td-client, which sit below tg-core, a
+  name with the process id and the time in it, removed by a drop guard so
+  a failed assertion still cleans up. Never a fixed path under `/tmp` or
+  `CARGO_TARGET_TMPDIR`;
+- passes whatever the working directory is (Cargo uses the package
+  directory; a test binary run by hand may be anywhere). Reach files
+  through `env!("CARGO_MANIFEST_DIR")`, never a relative path;
+- leaves the process environment alone (`clippy.toml` refuses
+  `std::env::set_var` and `remove_var`). What a test needs from the
+  environment, it takes as an argument;
+- waits for an observable event with a deadline, never for a fixed time: a
+  fixed sleep is too short on a loaded machine and wasted on an idle one;
+- passes in any language and time zone: user-visible text is compared with
+  `t!`, and times are computed from explicit inputs.
+
+These are checked by running the already-built test binaries in random
+order, several suites at once, one thread at a time, from other
+directories, and under another environment. Stable test binaries accept
+the unstable `--shuffle` option when `RUSTC_BOOTSTRAP=1` is set for that
+run only (nothing is built with it):
+
+```sh
+cargo test --workspace --no-run      # prints each test binary's path
+cd crates/tg-core && RUSTC_BOOTSTRAP=1 ../../target/debug/deps/tg_core-HASH \
+    -Z unstable-options --shuffle --shuffle-seed 7
+```
+
+Repeat that with other seeds, with eight copies running at once, with
+`--test-threads=1`, from the workspace root and from an empty directory,
+and with `LANGUAGE=tr`, `TZ=Pacific/Kiritimati`, `TZ=America/Adak`, and
+`HOME` and the `XDG_*` directories pointing at an empty directory.
+`--report-time` (same `RUSTC_BOOTSTRAP=1` condition) prints how long each
+test took.
 
 ## Running tests
 
