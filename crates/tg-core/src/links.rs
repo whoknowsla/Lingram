@@ -588,10 +588,10 @@ fn entity(offset: i64, length: i64, kind: Value) -> Value {
     serde_json::json!({"offset": offset, "length": length, "type": kind})
 }
 
-/// Builds a `FormattedText` from text and entities; used by tests here and in
-/// `tg-summary`.
-#[doc(hidden)]
-pub fn formatted(text: &str, entities: Vec<Value>) -> FormattedText {
+/// Builds a `FormattedText` from text and entities, for the tests of the
+/// modules that read entities.
+#[cfg(test)]
+pub(crate) fn formatted(text: &str, entities: Vec<Value>) -> FormattedText {
     FormattedText {
         text: text.to_owned(),
         entities: Value::Array(entities),

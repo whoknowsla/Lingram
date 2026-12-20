@@ -1171,53 +1171,22 @@ mod tests {
             }]
         );
     }
-}
-
-#[cfg(test)]
-mod moderation_section_tests {
-    use super::*;
-    use crate::types::ChatAdministratorRights;
-
-    fn group() -> ChatEditState {
-        ChatEditState {
-            kind: ChatKind::Supergroup { is_channel: false },
-            title: "Team".into(),
-            description: String::new(),
-            username: String::new(),
-            active_usernames: Vec::new(),
-            is_all_history_available: true,
-            sign_messages: false,
-            show_message_sender: false,
-            has_linked_chat: false,
-            has_protected_content: false,
-            join_to_send_messages: false,
-            join_by_request: false,
-            permissions: ChatPermissions::default(),
-            status: ChatMemberStatus::OWNER,
-            invite_link: String::new(),
-            member_count: 20,
-            slow_mode_delay: 0,
-            has_aggressive_anti_spam_enabled: false,
-            can_toggle_aggressive_anti_spam: true,
-            is_forum: false,
-        }
-    }
 
     #[test]
     fn topics_are_the_owners_choice_and_never_a_discussion_groups() {
-        let state = group();
+        let state = supergroup(false);
         assert!(edit_sections(&state).topics);
 
-        let mut discussion = group();
+        let mut discussion = supergroup(false);
         discussion.has_linked_chat = true;
         // "Discussion supergroups can't be converted to forums."
         assert!(!edit_sections(&discussion).topics);
 
-        let mut channel = group();
+        let mut channel = supergroup(false);
         channel.kind = ChatKind::Supergroup { is_channel: true };
         assert!(!edit_sections(&channel).topics);
 
-        let mut admin = group();
+        let mut admin = supergroup(false);
         admin.status = ChatMemberStatus::administrator(ChatAdministratorRights {
             can_change_info: true,
             can_restrict_members: true,
@@ -1229,7 +1198,7 @@ mod moderation_section_tests {
 
     #[test]
     fn turning_topics_on_is_planned_last() {
-        let state = group();
+        let state = supergroup(false);
         let mut draft = ChatEditDraft::from_state(&state);
         draft.title = "Renamed".into();
         draft.slow_mode_delay = 30;
@@ -1242,14 +1211,14 @@ mod moderation_section_tests {
 
     #[test]
     fn slow_mode_and_anti_spam_belong_to_groups_and_to_moderators() {
-        assert!(edit_sections(&group()).moderation);
+        assert!(edit_sections(&supergroup(false)).moderation);
 
-        let mut channel = group();
+        let mut channel = supergroup(false);
         channel.kind = ChatKind::Supergroup { is_channel: true };
         // A channel has no slow mode: only members post in a group.
         assert!(!edit_sections(&channel).moderation);
 
-        let mut plain = group();
+        let mut plain = supergroup(false);
         plain.status = ChatMemberStatus::administrator(ChatAdministratorRights {
             can_change_info: true,
             ..ChatAdministratorRights::default()
@@ -1259,7 +1228,7 @@ mod moderation_section_tests {
 
     #[test]
     fn only_changed_moderation_settings_are_written() {
-        let state = group();
+        let state = supergroup(false);
         let mut draft = ChatEditDraft::from_state(&state);
         assert!(plan(&state, &draft).is_empty());
 
@@ -1281,7 +1250,7 @@ mod moderation_section_tests {
 
     #[test]
     fn the_anti_spam_switch_is_not_written_where_telegram_refuses_it() {
-        let mut state = group();
+        let mut state = supergroup(false);
         state.can_toggle_aggressive_anti_spam = false;
         let mut draft = ChatEditDraft::from_state(&state);
         draft.has_aggressive_anti_spam_enabled = true;
@@ -1294,7 +1263,7 @@ mod moderation_section_tests {
         // the upgrade — so offering them here would take a slow-mode value,
         // plan nothing, and report that nothing changed. Absent is the
         // honest answer.
-        let mut state = group();
+        let mut state = supergroup(false);
         state.kind = ChatKind::BasicGroup;
         assert!(!edit_sections(&state).moderation);
 

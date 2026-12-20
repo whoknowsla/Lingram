@@ -1247,11 +1247,13 @@ mod tests {
                "type": {"@type": "textEntityTypeMentionName", "user_id": user_id}})
     }
 
-    fn formatted(text: &str, entities: Vec<Value>) -> FormattedText {
-        FormattedText {
-            text: text.into(),
-            entities: Value::Array(entities),
-        }
+    use crate::links::formatted;
+
+    /// A custom emoji on the two UTF-16 units at `offset`.
+    fn custom_emoji(offset: usize) -> Value {
+        json!({"@type": "textEntity", "offset": offset, "length": 2,
+               "type": {"@type": "textEntityTypeCustomEmoji",
+                        "custom_emoji_id": "5368324170671202286"}})
     }
 
     /// `**bold**` and nothing else: enough Markdown to tell what an edit
@@ -1640,9 +1642,7 @@ mod tests {
     /// every span between them is untouched and stays.
     #[test]
     fn formatting_between_two_changes_stays() {
-        let emoji = json!({"@type": "textEntity", "offset": 6, "length": 2,
-                           "type": {"@type": "textEntityTypeCustomEmoji",
-                                    "custom_emoji_id": "5368324170671202286"}});
+        let emoji = custom_emoji(6);
         let message = formatted(
             "hello 😀 world",
             vec![
@@ -1708,11 +1708,7 @@ mod tests {
     /// own span moves whole with it.
     #[test]
     fn a_surrogate_pair_beside_a_change_stays_whole() {
-        let emoji = |offset| {
-            json!({"@type": "textEntity", "offset": offset, "length": 2,
-                   "type": {"@type": "textEntityTypeCustomEmoji",
-                            "custom_emoji_id": "5368324170671202286"}})
-        };
+        let emoji = custom_emoji;
         let message = formatted("a😀b", vec![emoji(1)]);
         let edit = plain_edit(&message);
         for (typed, at) in [
@@ -2009,11 +2005,7 @@ mod tests {
     /// changed it is dropped, and surrogate pairs are never split.
     #[test]
     fn a_changed_custom_emoji_is_dropped_and_pairs_stay_whole() {
-        let emoji = |offset| {
-            json!({"@type": "textEntity", "offset": offset, "length": 2,
-                   "type": {"@type": "textEntityTypeCustomEmoji",
-                            "custom_emoji_id": "5368324170671202286"}})
-        };
+        let emoji = custom_emoji;
         let message = formatted("😀 hi 😀", vec![emoji(0), emoji(6)]);
         let edit = plain_edit(&message);
         // The second emoji replaced by another sharing its high surrogate.
@@ -2205,13 +2197,7 @@ mod tests {
     /// same split the sender made, entities moved with it.
     #[test]
     fn the_unsent_rest_continues_where_the_sent_parts_stop() {
-        let text = FormattedText {
-            text: "aaaa bbbb cccc".to_owned(),
-            entities: serde_json::json!([
-                {"@type": "textEntity", "offset": 10, "length": 4,
-                 "type": {"@type": "textEntityTypeBold"}}
-            ]),
-        };
+        let text = formatted("aaaa bbbb cccc", vec![entity(10, 4, "textEntityTypeBold")]);
         let parts = split_formatted_text(&text, 5);
         let first: usize = parts[0].text.encode_utf16().count();
         let rest = formatted_text_from(&text, first);
@@ -2453,15 +2439,13 @@ mod tests {
 
     #[test]
     fn split_preserves_entities_with_utf16_offsets() {
-        let text = FormattedText {
-            text: "aaaa bbbb".into(),
-            entities: serde_json::json!([
-                {"@type": "textEntity", "offset": 0, "length": 4,
-                 "type": {"@type": "textEntityTypeBold"}},
-                {"@type": "textEntity", "offset": 5, "length": 4,
-                 "type": {"@type": "textEntityTypeItalic"}},
-            ]),
-        };
+        let text = formatted(
+            "aaaa bbbb",
+            vec![
+                entity(0, 4, "textEntityTypeBold"),
+                entity(5, 4, "textEntityTypeItalic"),
+            ],
+        );
         let parts = split_formatted_text(&text, 5);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].text, "aaaa ");
