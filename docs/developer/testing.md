@@ -236,9 +236,9 @@ there and holds the lock while it runs:
   later display test then fails at once rather than queue behind it, since
   GTK cannot be started again on another thread.
 
-Display tests need a display and an accessibility bus. CI runs the 15 that
+Display tests need a display and an accessibility bus. CI runs the 13 that
 need nothing else; locally, add the web engine's view test if WebKitGTK 6.0
-is installed (16):
+is installed (14):
 
 ```sh
 # as CI does
@@ -254,7 +254,7 @@ xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored \
 The skipped ones are the probes and measurements below, which need real
 devices, NTgCalls or libmpv, and the live web window test, which needs
 WebKitGTK, OpenSSL and an accessibility registry the session bus can
-start. CI checks that exactly 15 passed, so adding or removing a display
+start. CI checks that exactly 13 passed, so adding or removing a display
 test means changing that count in `.github/workflows/accessibility.yml`.
 
 ## The deterministic AT-SPI fixture
@@ -321,7 +321,7 @@ descriptions only.
 ## Tests in CI
 
 - **`.github/workflows/accessibility.yml`**, on pushes to `main` and on pull
-  requests, runs `scripts/check-atspi.sh` and the 15 display tests that need
+  requests, runs `scripts/check-atspi.sh` and the 13 display tests that need
   no hardware, NTgCalls, libmpv or WebKitGTK under Xvfb, and fails unless
   exactly that many passed.
 - **`.github/workflows/checks.yml`**, on pushes to `main` and on pull

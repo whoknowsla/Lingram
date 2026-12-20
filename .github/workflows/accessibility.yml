@@ -46,7 +46,6 @@ jobs:
           sudo apt-get $apt_opts install -y --no-install-recommends \
             libgtk-4-dev libadwaita-1-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             python3-gi gir1.2-atspi-2.0 at-spi2-core dbus-x11 xvfb \
             gperf cmake ninja-build zlib1g-dev libssl-dev
 
@@ -97,9 +96,7 @@ jobs:
       # The tests that need a display (`#[ignore]`, so `cargo test` skips
       # them): the row helpers' roles and activation, focus and menus, the
       # conversation view's focus memory, windows and views freed when
-      # closed, the key-event chord, the call window's device menu, and the
-      # recorder chain's safety checks (which decode and encode Ogg Opus,
-      # hence the GStreamer plugin packages above).
+      # closed, the key-event chord, and the call window's device menu.
       # `process_globals::with_gtk` runs them on one GTK thread, so they can
       # run together. Left out, because CI does not have what they need:
       # the probes and measurements (`measure_*`, `probe_*`,
@@ -118,4 +115,4 @@ jobs:
             --skip measure_ --skip probe_ --skip installed_libmpv \
             --skip webkit:: --skip web_window::live_tests | tee "$log"
           passed="$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log" | awk '{ total += $1 } END { print total + 0 }')"
-          test "$passed" -eq 15 || { echo "::error::expected 15 display tests to pass, $passed did; update the count when a display test is added or removed"; exit 1; }
+          test "$passed" -eq 13 || { echo "::error::expected 13 display tests to pass, $passed did; update the count when a display test is added or removed"; exit 1; }

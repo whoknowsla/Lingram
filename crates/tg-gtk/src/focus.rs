@@ -267,13 +267,12 @@ mod tests {
                 |_| {},
                 || {},
             );
-            let context = glib::MainContext::default();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !focus_is_inside_popover(&window) && std::time::Instant::now() < deadline {
-                context.iteration(false);
-            }
             assert!(
-                focus_is_inside_popover(&window),
+                crate::test_support::pump_until(
+                    &glib::MainContext::default(),
+                    std::time::Duration::from_secs(5),
+                    || focus_is_inside_popover(&window),
+                ),
                 "the open menu holds the window's focus"
             );
             let focused = GtkWindowExt::focus(&window).expect("something has focus");

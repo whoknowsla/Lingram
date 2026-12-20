@@ -1069,100 +1069,89 @@ mod tests {
     /// the write queued before it.
     #[test]
     fn queued_round_trips_run_one_after_another() {
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| {
-                context.block_on(async {
-                    let serial = Serial::default();
-                    let log = Rc::new(RefCell::new(Vec::new()));
-                    for (task, delay) in [(1, 20), (2, 1), (3, 5)] {
-                        let log = Rc::clone(&log);
-                        serial.push(async move {
-                            log.borrow_mut().push((task, "start"));
-                            glib::timeout_future(Duration::from_millis(delay)).await;
-                            log.borrow_mut().push((task, "end"));
-                        });
-                    }
-                    let finished = Rc::new(Cell::new(false));
-                    serial.push({
-                        let finished = Rc::clone(&finished);
-                        async move { finished.set(true) }
+        crate::test_support::with_private_context(|context| {
+            context.block_on(async {
+                let serial = Serial::default();
+                let log = Rc::new(RefCell::new(Vec::new()));
+                for (task, delay) in [(1, 20), (2, 1), (3, 5)] {
+                    let log = Rc::clone(&log);
+                    serial.push(async move {
+                        log.borrow_mut().push((task, "start"));
+                        glib::timeout_future(Duration::from_millis(delay)).await;
+                        log.borrow_mut().push((task, "end"));
                     });
-                    while !finished.get() {
-                        glib::timeout_future(Duration::from_millis(1)).await;
-                    }
-                    assert_eq!(
-                        *log.borrow(),
-                        [
-                            (1, "start"),
-                            (1, "end"),
-                            (2, "start"),
-                            (2, "end"),
-                            (3, "start"),
-                            (3, "end"),
-                        ]
-                    );
-                    assert!(!serial.0.running.get());
-                })
+                }
+                // An answer comes after everything queued before it.
+                let after =
+                    glib::future_with_timeout(Duration::from_secs(5), serial.answer(async {}))
+                        .await;
+                assert_eq!(after, Ok(Some(())), "the queue stalled");
+                assert_eq!(
+                    *log.borrow(),
+                    [
+                        (1, "start"),
+                        (1, "end"),
+                        (2, "start"),
+                        (2, "end"),
+                        (3, "start"),
+                        (3, "end"),
+                    ]
+                );
             })
-            .expect("a fresh context is free to own");
+        });
     }
 
     /// A task that panics ends its drain, but not the queue: what is pushed
     /// afterwards still runs.
     #[test]
     fn a_panicking_round_trip_does_not_stall_the_ones_after_it() {
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| {
-                context.block_on(async {
-                    let serial = Serial::default();
-                    serial.push(async { panic!("a settings task panicked") });
-                    while serial.0.running.get() {
-                        glib::timeout_future(Duration::from_millis(1)).await;
-                    }
-                    let ran = Rc::new(Cell::new(false));
-                    serial.push({
-                        let ran = Rc::clone(&ran);
-                        async move { ran.set(true) }
-                    });
-                    for _ in 0..1000 {
-                        if ran.get() {
-                            break;
-                        }
-                        glib::timeout_future(Duration::from_millis(1)).await;
-                    }
-                    assert!(ran.get());
-                })
+        crate::test_support::with_private_context(|context| {
+            context.block_on(async {
+                let serial = Serial::default();
+                // Dropped with the panicking task, which is when its drain
+                // ends: the next push then has to start a drain of its own.
+                let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+                serial.push(async move {
+                    let _held = held;
+                    panic!("a settings task panicked")
+                });
+                let ended = glib::future_with_timeout(Duration::from_secs(5), dropped).await;
+                assert!(
+                    matches!(ended, Ok(Err(_))),
+                    "the panicking task was never dropped"
+                );
+                let after = glib::future_with_timeout(
+                    Duration::from_secs(5),
+                    serial.answer(async { true }),
+                )
+                .await;
+                assert_eq!(after, Ok(Some(true)), "the queue stalled after a panic");
             })
-            .expect("a fresh context is free to own");
+        });
     }
 
     /// An answered read waits its turn behind what was queued before it.
     #[test]
     fn an_answer_comes_after_the_round_trips_queued_before_it() {
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| {
-                context.block_on(async {
-                    let serial = Serial::default();
-                    let written = Rc::new(Cell::new(false));
-                    serial.push({
+        crate::test_support::with_private_context(|context| {
+            context.block_on(async {
+                let serial = Serial::default();
+                let written = Rc::new(Cell::new(false));
+                serial.push({
+                    let written = Rc::clone(&written);
+                    async move {
+                        glib::timeout_future(Duration::from_millis(10)).await;
+                        written.set(true);
+                    }
+                });
+                let seen = serial
+                    .answer({
                         let written = Rc::clone(&written);
-                        async move {
-                            glib::timeout_future(Duration::from_millis(10)).await;
-                            written.set(true);
-                        }
-                    });
-                    let seen = serial
-                        .answer({
-                            let written = Rc::clone(&written);
-                            async move { written.get() }
-                        })
-                        .await;
-                    assert_eq!(seen, Some(true));
-                })
+                        async move { written.get() }
+                    })
+                    .await;
+                assert_eq!(seen, Some(true));
             })
-            .expect("a fresh context is free to own");
+        });
     }
 }

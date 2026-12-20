@@ -2799,15 +2799,11 @@ mod tests {
 
     /// Iterates the main loop until `weak` has let go, or two seconds pass.
     fn let_go<T: glib::object::ObjectType>(weak: &glib::WeakRef<T>) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            while glib::MainContext::default().iteration(false) {}
-            if weak.upgrade().is_none() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        false
+        crate::test_support::pump_until(
+            &glib::MainContext::default(),
+            std::time::Duration::from_secs(2),
+            || weak.upgrade().is_none(),
+        )
     }
 
     /// A media window that holds itself never reaches dispose, so its

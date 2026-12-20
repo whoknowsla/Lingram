@@ -520,10 +520,7 @@ mod tests {
         let popover = popover_of(list.upcast_ref());
         let context = glib::MainContext::default();
         let settle = |done: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !done() && std::time::Instant::now() < deadline {
-                context.iteration(false);
-            }
+            crate::test_support::pump_until(&context, std::time::Duration::from_secs(5), done);
         };
         settle(&|| popover.is_mapped() && GtkWindowExt::focus(&window).is_some());
         let focused = || {

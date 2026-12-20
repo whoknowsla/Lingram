@@ -53,6 +53,8 @@ mod secret;
 mod settings;
 mod sounds;
 mod style;
+#[cfg(test)]
+mod test_support;
 mod timers;
 mod topics;
 mod voice;

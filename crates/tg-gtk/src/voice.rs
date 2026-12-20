@@ -1065,7 +1065,6 @@ mod tests {
     /// A received HLS manifest played through GStreamer must not fetch the
     /// segment it names. A loopback listener stands in for the sender's host.
     #[test]
-    #[ignore = "initialises GStreamer; run deliberately"]
     fn a_manifest_inside_an_attachment_is_not_followed() {
         let _globals = crate::process_globals::lock();
         assert!(ensure_gstreamer(), "GStreamer is not available");
@@ -1098,51 +1097,26 @@ mod tests {
         playbin.set_property("uri", uri.as_str());
         playbin.set_property_from_str("flags", "audio");
         let _ = playbin.set_state(gst::State::Paused);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut contacted = false;
-        while std::time::Instant::now() < deadline && !contacted {
-            contacted = listener.accept().is_ok();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        // Prerolling needs data, so a demuxer that followed the manifest has
+        // connected before the pipeline can be done; one that did not ends
+        // with an error (nothing can read the file) or a preroll. A
+        // follower is still waiting for its answer at the deadline.
+        let done = playbin.bus().expect("playbin bus").timed_pop_filtered(
+            gst::ClockTime::from_seconds(10),
+            &[
+                gst::MessageType::Error,
+                gst::MessageType::AsyncDone,
+                gst::MessageType::Eos,
+            ],
+        );
         let _ = playbin.set_state(gst::State::Null);
         assert!(
-            !contacted,
+            listener.accept().is_err(),
             "GStreamer fetched the address a received file named"
         );
-    }
-
-    /// The recording chain really links, with a path that would have broken a
-    /// launch string.
-    ///
-    /// `#[ignore]`d and holding `process_globals::lock` like the other
-    /// diagnostics here: it initialises GStreamer, which is one per process.
-    /// It builds and links elements only — no device is opened and the
-    /// pipeline is never played — so it needs the plugins installed but no
-    /// microphone.
-    #[test]
-    #[ignore = "initialises GStreamer; run deliberately"]
-    fn the_recording_chain_links_with_a_path_a_launch_string_would_break() {
-        let _globals = crate::process_globals::lock();
-        assert!(ensure_gstreamer(), "GStreamer is not available");
-        let hostile = r#"/tmp/lin gram" ! fakesink name=x \/voice.ogg"#;
-        let bin = build_encoder(hostile).expect("the chain builds");
         assert!(
-            bin.static_pad("sink").is_some(),
-            "the microphone has nowhere to link to"
-        );
-        let sink = bin
-            .by_name("filesink0")
-            .or_else(|| {
-                bin.iterate_elements()
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e.factory().is_some_and(|f| f.name() == "filesink"))
-            })
-            .expect("the file sink is in the bin");
-        assert_eq!(
-            sink.property::<Option<String>>("location").as_deref(),
-            Some(hostile),
-            "the path must survive verbatim as a property"
+            done.is_some(),
+            "GStreamer never finished with the received file"
         );
     }
 
@@ -1185,9 +1159,11 @@ mod tests {
         // be set as a property rather than pasted into a launch string. This
         // proves the rest of the chain still links to an arbitrary source and
         // produces a non-empty Ogg — with a test tone, never the microphone.
+        // The file's name would have broken that launch string: it must reach
+        // the file sink verbatim, as a property.
         assert!(ensure_gstreamer(), "GStreamer is required for this test");
         let scratch = Scratch::new("encoder");
-        let path = scratch.join("recording.ogg");
+        let path = scratch.join(r#"lin gram" ! fakesink name=x \voice.ogg"#);
         let location = path.to_string_lossy().into_owned();
 
         let source = gst::ElementFactory::make("audiotestsrc")
@@ -1195,6 +1171,17 @@ mod tests {
             .build()
             .expect("audiotestsrc is installed");
         let encoder = build_encoder(&location).expect("the encoder chain builds");
+        let sink = encoder
+            .iterate_elements()
+            .into_iter()
+            .flatten()
+            .find(|e| e.factory().is_some_and(|f| f.name() == "filesink"))
+            .expect("the file sink is in the bin");
+        assert_eq!(
+            sink.property::<Option<String>>("location").as_deref(),
+            Some(location.as_str()),
+            "the path must survive verbatim as a property"
+        );
         let pipeline = gst::Pipeline::new();
         pipeline
             .add_many([&source, encoder.upcast_ref::<gst::Element>()])
@@ -1294,59 +1281,60 @@ mod tests {
     fn a_microphone_that_fails_mid_recording_is_reported_at_once() {
         assert!(ensure_gstreamer(), "GStreamer is required for this test");
         let scratch = Scratch::new("recorder-failure");
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| {
-                let source = gst::ElementFactory::make("audiotestsrc")
-                    .property("is-live", true)
-                    .build()
-                    .expect("audiotestsrc is installed");
-                let recorder = Recorder::start_from(source.clone(), scratch.join("voice-test.ogg"))
-                    .expect("the recorder starts");
-                let failed = Rc::new(Cell::new(0));
-                recorder.connect_failure({
-                    let failed = Rc::clone(&failed);
-                    move || failed.set(failed.get() + 1)
-                });
-                // Waits on what is being waited for, with a deadline, so a
-                // loaded machine is slower but never wrong.
-                let settle_until = |unmet: &str, done: &dyn Fn() -> bool| {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    while !done() {
-                        assert!(std::time::Instant::now() < deadline, "{unmet}");
-                        if !context.iteration(false) {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                    }
-                };
-                settle_until("the recording never started", &|| {
-                    source.current_state() == gst::State::Playing
-                });
-
-                // What a lost device does: the source stops and says why.
-                source.set_locked_state(true);
-                let _ = source.set_state(gst::State::Null);
-                let _ = source.post_message(
-                    gst::message::Error::builder(gst::ResourceError::Read, "device lost")
-                        .src(&source)
-                        .build(),
-                );
-                settle_until("the failure was not reported when it happened", &|| {
-                    failed.get() >= 1
-                });
-                while context.iteration(false) {}
-                assert_eq!(failed.get(), 1, "the failure was reported more than once");
-
-                let started = std::time::Instant::now();
-                let result = recorder.finish();
+        crate::test_support::with_private_context(|context| {
+            let source = gst::ElementFactory::make("audiotestsrc")
+                .property("is-live", true)
+                .build()
+                .expect("audiotestsrc is installed");
+            let recorder = Recorder::start_from(source.clone(), scratch.join("voice-test.ogg"))
+                .expect("the recorder starts");
+            let failed = Rc::new(Cell::new(0));
+            recorder.connect_failure({
+                let failed = Rc::clone(&failed);
+                move || failed.set(failed.get() + 1)
+            });
+            // Waits on what is being waited for, with a deadline, so a
+            // loaded machine is slower but never wrong.
+            let settle_until = |unmet: &str, done: &dyn Fn() -> bool| {
                 assert!(
-                    started.elapsed() < std::time::Duration::from_secs(1),
-                    "stopping waited for an end of stream that cannot come"
+                    crate::test_support::pump_until(
+                        context,
+                        std::time::Duration::from_secs(5),
+                        done,
+                    ),
+                    "{unmet}"
                 );
-                assert_eq!(result.err(), Some(t!("voice-recording-interrupted")));
-                assert_eq!(failed.get(), 1, "stopping reported the failure again");
-            })
-            .expect("thread-default test context");
+            };
+            settle_until("the recording never started", &|| {
+                source.current_state() == gst::State::Playing
+            });
+
+            // What a lost device does: the source stops and says why.
+            source.set_locked_state(true);
+            let _ = source.set_state(gst::State::Null);
+            let _ = source.post_message(
+                gst::message::Error::builder(gst::ResourceError::Read, "device lost")
+                    .src(&source)
+                    .build(),
+            );
+            settle_until("the failure was not reported when it happened", &|| {
+                failed.get() >= 1
+            });
+            while context.iteration(false) {}
+            assert_eq!(failed.get(), 1, "the failure was reported more than once");
+
+            // Waiting for the end of stream takes all of FINISH_TIMEOUT
+            // and ends "incomplete"; anything shorter did not wait, so
+            // a loaded machine cannot fail this.
+            let started = std::time::Instant::now();
+            let result = recorder.finish();
+            assert!(
+                started.elapsed() < FINISH_TIMEOUT,
+                "stopping waited for an end of stream that cannot come"
+            );
+            assert_eq!(result.err(), Some(t!("voice-recording-interrupted")));
+            assert_eq!(failed.get(), 1, "stopping reported the failure again");
+        });
     }
 
     #[test]

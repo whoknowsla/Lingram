@@ -92,9 +92,8 @@ Its one job, `atspi` (90-minute limit), runs these steps:
    [the AT-SPI fixture](testing.md#the-deterministic-at-spi-fixture)).
 7. **Display tests**: runs the ignored tg-gtk tests under `xvfb-run` and
    `dbus-run-session`, skipping the probes, measurements and web engine
-   tests (see [display tests](testing.md#display-tests)), with the GStreamer
-   plugin packages the recorder tests need, and fails unless exactly 15
-   passed, because a skip that matches nothing is silent in libtest and a
+   tests (see [display tests](testing.md#display-tests)), and fails unless
+   exactly 13 passed, because a skip that matches nothing is silent in libtest and a
    renamed test would otherwise go quiet.
 
 This workflow and the checks workflow are the two that run on pull requests
