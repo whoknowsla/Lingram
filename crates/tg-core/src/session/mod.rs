@@ -1158,6 +1158,30 @@ mod tests {
     use super::*;
     use crate::events::SemanticEvent;
 
+    /// The editor is offered where it has a section to show: a private
+    /// channel's administrator who may only invite gets the invite link, a
+    /// public one's has nothing to edit, and a member of a locked group is
+    /// offered nothing.
+    #[test]
+    fn the_editor_is_offered_only_with_something_on_it() {
+        let channel = ChatKind::Supergroup { is_channel: true };
+        let inviter = json!({
+            "@type": "chatMemberStatusAdministrator",
+            "can_be_edited": false,
+            "rights": {"@type": "chatAdministratorRights", "can_invite_users": true},
+        });
+        let private = json!({"status": inviter, "usernames": {"active_usernames": []}});
+        let public = json!({"status": inviter, "usernames": {"active_usernames": ["news"]}});
+        assert!(offers_editing(channel, ChatPermissions::NONE, &private));
+        assert!(!offers_editing(channel, ChatPermissions::NONE, &public));
+        let member = json!({"status": {"@type": "chatMemberStatusMember", "member_until_date": 0}});
+        assert!(!offers_editing(
+            ChatKind::Supergroup { is_channel: false },
+            ChatPermissions::NONE,
+            &member
+        ));
+    }
+
     /// Completes after `polls` pending polls, waking itself each time, so
     /// futures finish in an order other than the one they were given in.
     struct After {

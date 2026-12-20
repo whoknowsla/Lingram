@@ -514,12 +514,7 @@ impl Session {
     /// title, keeping raw TDLib objects below the GTK boundary.
     pub async fn chat_profile(&self, chat_id: ChatId) -> TdResult<ChatProfile> {
         let chat = self.chat_or_fetch(chat_id).await?;
-        let is_saved_messages = match chat.kind {
-            ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
-                user_id != 0 && user_id == self.store.my_id()
-            }
-            _ => false,
-        };
+        let is_saved_messages = is_saved_messages(chat.kind, self.store.my_id());
         // Needs the member status, the peer and the secret chat's state,
         // which the profile itself does not carry.
         let can_set_auto_delete = crate::permissions::can_change_auto_delete(
@@ -929,6 +924,17 @@ fn has_sensitive_content(object: &Value) -> bool {
 /// `user` is the person behind a user member, when TDLib could describe
 /// them; `chat_title` names a chat that is a member, posting as itself. A
 /// member TDLib sent no sender for is left out (`None`).
+/// Whether a chat is the account's own Saved Messages: a one-to-one chat
+/// with itself, once the account's own id is known.
+fn is_saved_messages(kind: ChatKind, my_id: UserId) -> bool {
+    match kind {
+        ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
+            user_id != 0 && user_id == my_id
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn member_entry(
     raw: &Value,
     user: Option<User>,
@@ -1209,6 +1215,59 @@ mod tests {
         let entry = member_entry(&channel, None, |_| Some("News".into())).expect("a chat");
         assert_eq!((entry.user_id, entry.name.as_str()), (0, "News"));
         assert!(member_entry(&json!({"@type": "chatMember"}), None, |_| None).is_none());
+    }
+
+    /// A member whose name is blank is still called something.
+    #[test]
+    fn a_member_with_a_blank_name_is_named_by_id() {
+        let raw = json!({
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderUser", "user_id": 7},
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let blank = crate::types::test_user(7, "  ", "");
+        let entry = member_entry(&raw, Some(blank), |_| None).expect("a user member");
+        assert_eq!(entry.name, t!("core-user-fallback-name", id = "7"));
+        let named = crate::types::test_user(7, "Ada", "");
+        let entry = member_entry(&raw, Some(named), |_| None).expect("a user member");
+        assert_eq!(entry.name, "Ada");
+    }
+
+    #[test]
+    fn only_a_chat_with_oneself_is_saved_messages() {
+        assert!(is_saved_messages(ChatKind::Private { user_id: 5 }, 5));
+        assert!(!is_saved_messages(ChatKind::Private { user_id: 6 }, 5));
+        // Before the account's own id is known, nothing is.
+        assert!(!is_saved_messages(ChatKind::Private { user_id: 0 }, 0));
+        assert!(!is_saved_messages(ChatKind::BasicGroup, 5));
+    }
+
+    /// Who may answer join requests gets the entry even when counting them
+    /// failed; anyone else gets no entry and no request is made.
+    #[test]
+    fn the_join_request_entry_is_open_only_to_those_who_may_answer() {
+        let session = Session::refusing();
+        let group = crate::types::Chat {
+            kind: ChatKind::Supergroup { is_channel: false },
+            ..crate::types::test_chat(-100, "Club")
+        };
+        let facts = |status: Value| {
+            crate::test_support::block_on(
+                session.join_request_facts(&group, &json!({"status": status})),
+                std::time::Duration::from_secs(5),
+            )
+            .expect("a refusal answers at once")
+        };
+        assert_eq!(
+            facts(json!({"@type": "chatMemberStatusMember", "member_until_date": 0})),
+            (false, 0)
+        );
+        assert_eq!(
+            facts(
+                json!({"@type": "chatMemberStatusCreator", "is_anonymous": false, "is_member": true})
+            ),
+            (true, 0)
+        );
     }
 
     /// A restriction is a remote sentence and is cleaned like one; a null
