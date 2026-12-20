@@ -424,6 +424,67 @@ mod tests {
 
     /// A value that is blank once trimmed is not set, at every step: it
     /// falls through to the next source instead of reaching TDLib empty.
+    /// A .env is read when it is the user's own, is quietly absent when it
+    /// is not there, and is not trusted when someone else could rewrite it.
+    #[test]
+    fn only_a_private_env_file_is_read() {
+        let dir = crate::private_files::Scratch::new("trusted");
+        let own = dir.join("own.env");
+        crate::private_files::create_new_file(&own).expect("create");
+        std::fs::write(&own, "TELEGRAM_API_ID=1").expect("write");
+        assert_eq!(read_trusted(&own).as_deref(), Some("TELEGRAM_API_ID=1"));
+        assert_eq!(read_trusted(&dir.join("absent.env")), None);
+        let shared = dir.join("shared.env");
+        std::fs::write(&shared, "TELEGRAM_API_ID=1").expect("write");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o620)).expect("chmod");
+        assert_eq!(read_trusted(&shared), None);
+    }
+
+    /// The configuration directory's file and the one beside the program
+    /// are both looked at; the data directory is the application's own.
+    #[test]
+    fn the_env_file_and_data_directory_are_where_the_guide_says() {
+        let candidates = env_file_candidates();
+        if let Ok(path) = config_env_path() {
+            assert!(candidates.contains(&path), "{candidates:?}");
+        }
+        let exe = std::env::current_exe().expect("this test's own program");
+        let beside = exe.parent().expect("a directory").join(".env");
+        assert!(candidates.contains(&beside), "{candidates:?}");
+        match data_dir() {
+            Ok(dir) => assert!(dir.is_absolute() && dir.ends_with("lingram"), "{dir:?}"),
+            Err(_) => assert!(std::env::var_os("XDG_DATA_HOME").is_none()),
+        }
+    }
+
+    /// Either credential missing is no credentials, even when the other is
+    /// there.
+    #[test]
+    fn one_credential_without_the_other_is_none() {
+        assert_eq!(
+            parse_env_file("TELEGRAM_API_ID=\nTELEGRAM_API_HASH=abc"),
+            None
+        );
+        assert_eq!(
+            parse_env_file("TELEGRAM_API_ID=123\nTELEGRAM_API_HASH="),
+            None
+        );
+        assert_eq!(parse_env_file("TELEGRAM_API_HASH=abc"), None);
+    }
+
+    /// Only a file already there is left alone quietly; any other failure
+    /// to create the empty file is reported.
+    #[test]
+    fn an_env_file_that_cannot_be_created_is_an_error() {
+        let dir = crate::private_files::Scratch::new("uncreatable");
+        let too_long = dir.join("x".repeat(300));
+        assert!(matches!(
+            create_empty_env_file(&too_long),
+            Err(ConfigError::Io { .. })
+        ));
+    }
+
     #[test]
     fn a_blank_value_is_not_a_credential() {
         assert!(ApiCredentials::from_pair("123", "   ").is_none());

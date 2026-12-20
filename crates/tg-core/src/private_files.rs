@@ -396,6 +396,60 @@ mod tests {
         );
     }
 
+    /// The cap is a megabyte, and a file of exactly that size is read
+    /// whole: refused past it, never cut short at it.
+    #[test]
+    fn a_private_file_of_exactly_the_cap_is_read_whole() {
+        assert_eq!(MAX_PRIVATE_READ, 1 << 20);
+        let dir = scratch("at-cap");
+        let path = dir.join(".env");
+        let file = create_new_file(&path).expect("create");
+        file.set_len(MAX_PRIVATE_READ).expect("grow");
+        let read = read_private(&path).expect("read").expect("private");
+        assert_eq!(read.len() as u64, MAX_PRIVATE_READ);
+    }
+
+    /// What is narrowed is the file at the path: a link planted there is
+    /// refused, not followed to narrow whatever it points at, and a FIFO
+    /// does not hang the open.
+    #[test]
+    fn restrict_narrows_the_file_at_the_path_and_nothing_it_points_at() {
+        let dir = scratch("restrict");
+        let target = dir.join("target");
+        std::fs::write(&target, "x").expect("write");
+        std::fs::set_permissions(&target, Permissions::from_mode(0o644)).expect("chmod");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(restrict(&link).is_err(), "a link is not followed");
+        let mode = std::fs::metadata(&target).expect("stat").mode() & 0o777;
+        assert_eq!(mode, 0o644, "the file a link points at is left alone");
+
+        restrict(&target).expect("narrowed");
+        let mode = std::fs::metadata(&target).expect("stat").mode() & 0o777;
+        assert_eq!(mode, FILE_MODE);
+
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("path");
+        // SAFETY: a valid NUL-terminated path; mkfifo touches nothing else.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(restrict(&fifo).is_ok()));
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "a FIFO with no writer did not hang the open"
+        );
+    }
+
+    #[test]
+    fn a_scratch_directory_is_gone_once_dropped() {
+        let dir = Scratch::new("dropped");
+        let path = dir.as_ref().to_path_buf();
+        std::fs::write(path.join("file"), "x").expect("write");
+        drop(dir);
+        assert!(!path.exists());
+    }
+
     /// Neither creating nor narrowing goes through a link planted at the
     /// path: the file it points at is not truncated and keeps its mode.
     #[test]
