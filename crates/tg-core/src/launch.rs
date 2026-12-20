@@ -600,7 +600,15 @@ mod tests {
 
     #[test]
     fn a_trailing_dot_or_space_does_not_hide_the_extension() {
-        for name in ["update.desktop.", "run.sh .", "setup.exe...", "page.html "] {
+        // Dots and spaces in any order: a space after the dot, too.
+        for name in [
+            "update.desktop.",
+            "run.sh .",
+            "setup.exe...",
+            "page.html ",
+            "run.sh. ",
+            "setup.exe . .",
+        ] {
             assert!(file_risk(name).is_some(), "{name}");
         }
         for name in [

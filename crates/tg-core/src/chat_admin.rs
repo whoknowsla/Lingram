@@ -1130,8 +1130,19 @@ mod tests {
             flag.set(&mut covered, true);
             assert_ne!(covered, before, "{flag:?} shares a field with another row");
             assert!(flag.get(&covered));
+            // Each switch reads its own field and no other.
+            let mut alone = ChatPermissions::NONE;
+            flag.set(&mut alone, true);
+            for other in PERMISSION_FLAGS {
+                assert_eq!(
+                    other.get(&alone),
+                    other == *flag,
+                    "{other:?} read as {flag:?}"
+                );
+            }
         }
         assert_eq!(covered, ChatPermissions::ALL);
+        assert_eq!(granted_permission_count(&ChatPermissions::NONE, true), 0);
         assert_eq!(granted_permission_count(&ChatPermissions::ALL, true), 16);
         // Outside a forum the topics row is not shown, and not counted.
         assert_eq!(granted_permission_count(&ChatPermissions::ALL, false), 15);
