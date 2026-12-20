@@ -520,7 +520,11 @@ mod tests {
     /// directory's `.env`, compared after resolving `..` and symlinks — the
     /// development candidate is spelt with `..` and would never compare equal
     /// as written. `cargo test` runs this from the package directory, which
-    /// no fixed candidate names.
+    /// no fixed candidate names. Started from the workspace root instead,
+    /// the development build's fixed workspace candidate is the same file as
+    /// the working directory's `.env` without being derived from it; it is
+    /// recognised by its compile-time spelling, once, and any other
+    /// candidate that resolves there still fails.
     #[test]
     fn candidates_never_come_from_the_working_directory() {
         let explicit = std::env::var_os("LINGRAM_ENV_FILE").map(PathBuf::from);
@@ -533,6 +537,9 @@ mod tests {
             }
         };
         let cwd_env = resolve(&cwd.join(".env"));
+        #[cfg(debug_assertions)]
+        let mut workspace_candidate =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.env"));
         for candidate in env_file_candidates() {
             if Some(&candidate) == explicit.as_ref() {
                 // The user's own explicit choice, however they spelt it.
@@ -543,6 +550,11 @@ mod tests {
                 "{} is relative",
                 candidate.display()
             );
+            #[cfg(debug_assertions)]
+            if workspace_candidate.as_ref() == Some(&candidate) {
+                workspace_candidate = None;
+                continue;
+            }
             assert_ne!(
                 resolve(&candidate),
                 cwd_env,
