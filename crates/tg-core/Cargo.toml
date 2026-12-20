@@ -46,3 +46,6 @@ tg-core = { path = ".", features = ["test-support"] }
 # `TdHandle::refusing`, for tests of the reducer and of what a session does
 # when TDLib refuses a request.
 td-client = { path = "../td-client", features = ["test-support"] }
+# To build the HTTP responses a payment provider sends, so that reading
+# them is tested without a network. reqwest already depends on it.
+http = "1"

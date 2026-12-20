@@ -2251,6 +2251,7 @@ dependencies = [
  "bytes",
  "form_urlencoded",
  "getrandom 0.4.3",
+ "http",
  "icu_normalizer",
  "icu_properties",
  "libc",
