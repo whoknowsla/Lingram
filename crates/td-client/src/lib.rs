@@ -308,6 +308,20 @@ impl TdHandle {
         self.client_id
     }
 
+    /// A handle on which every request fails at once with
+    /// [`TdError::ClientClosed`], as after shutdown, and nothing reaches
+    /// TDLib: for tests of what a caller does when a request is refused.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn refusing() -> TdHandle {
+        let inner = RuntimeInner::new();
+        *inner.accepting.write().expect("accepting lock poisoned") = false;
+        TdHandle {
+            client_id: NO_CLIENT,
+            inner: Arc::new(inner),
+        }
+    }
+
     /// Sends a raw JSON request and awaits the correlated response.
     /// The `@extra` field is managed here; callers must not set it.
     pub async fn send_raw(&self, mut request: Value) -> TdResult<Value> {

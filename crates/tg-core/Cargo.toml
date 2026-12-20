@@ -43,3 +43,6 @@ test-support = []
 # for its integration tests under tests/, which build against the library
 # without cfg(test).
 tg-core = { path = ".", features = ["test-support"] }
+# `TdHandle::refusing`, for tests of the reducer and of what a session does
+# when TDLib refuses a request.
+td-client = { path = "../td-client", features = ["test-support"] }

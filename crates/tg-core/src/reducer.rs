@@ -1293,6 +1293,8 @@ mod tests {
     use td_client::TdRuntime;
 
     use super::*;
+    use crate::events::{EventFilter, Subscription};
+    use crate::store::Store;
 
     /// Everything below is answered locally by TDLib; opening an empty
     /// database takes milliseconds. Past this, a request is stuck.
@@ -1462,6 +1464,347 @@ mod tests {
             message_key(&json!({"message_id": 9}), "updateMessageEdited"),
             None
         );
+    }
+
+    /// A reducer whose requests never reach TDLib (each is refused at
+    /// once), with a subscriber to every event it publishes.
+    struct Harness {
+        reducer: Reducer,
+        events: Subscription,
+        auth_rx: watch::Receiver<AuthState>,
+    }
+
+    fn harness() -> Harness {
+        let (_, writer) = StoreWriter::for_test();
+        let hub = EventHub::default();
+        let events = hub.subscribe(EventFilter::All);
+        let (auth_tx, auth_rx) = watch::channel(AuthState::WaitPhoneNumber);
+        let reducer = Reducer {
+            writer,
+            hub,
+            auth_tx,
+            connection_tx: watch::channel(ConnectionState::Connecting).0,
+            handle: TdHandle::refusing(),
+            bootstrap: bootstrap(auth_rx.clone()),
+            messages: Arc::default(),
+            logged_out: Arc::default(),
+        };
+        Harness {
+            reducer,
+            events,
+            auth_rx,
+        }
+    }
+
+    impl Harness {
+        /// Applies one update and returns what it published, in order.
+        fn apply(&mut self, update: Value) -> Vec<SemanticEvent> {
+            self.reducer.apply(&update);
+            std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+        }
+
+        fn store(&self) -> &Store {
+            &self.reducer.writer.store
+        }
+    }
+
+    fn secret_chat_row(chat_id: ChatId, secret_chat_id: i32) -> Value {
+        json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "@type": "chat",
+                "id": chat_id,
+                "type": {"@type": "chatTypeSecret", "secret_chat_id": secret_chat_id, "user_id": 7},
+                "title": "Bob",
+                "positions": [{
+                    "@type": "chatPosition",
+                    "list": {"@type": "chatListMain"},
+                    "order": "100",
+                    "is_pinned": false,
+                }],
+            },
+        })
+    }
+
+    fn secret_chat_update(id: i32, state: &str) -> Value {
+        json!({
+            "@type": "updateSecretChat",
+            "secret_chat": {
+                "@type": "secretChat",
+                "id": id,
+                "user_id": 7,
+                "state": {"@type": state},
+                "is_outbound": true,
+                "key_hash": "",
+                "layer": 0,
+            },
+        })
+    }
+
+    /// `updateSecretChat` names a secret chat, which no consumer knows: what
+    /// is published names the chat, after the store holds the new state.
+    #[test]
+    fn a_secret_chat_update_is_published_under_its_chat() {
+        let mut harness = harness();
+        harness.apply(secret_chat_row(-40, 9));
+
+        let events = harness.apply(secret_chat_update(9, "secretChatStateReady"));
+        assert!(
+            events.contains(&SemanticEvent::ChatUpdated { chat_id: -40 }),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SemanticEvent::ChatListChanged {
+                    chat_id: -40,
+                    kind: ChatListChangeKind::Updated,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.chat_id() == Some(-40)),
+            "{events:?}"
+        );
+        assert_eq!(
+            harness.store().secret_chat(9).map(|secret| secret.state),
+            Some(SecretChatState::Ready)
+        );
+
+        // The same state again changes nothing, and says nothing.
+        assert_eq!(
+            harness.apply(secret_chat_update(9, "secretChatStateReady")),
+            []
+        );
+        // A secret chat whose chat is not known yet is kept, and announced
+        // to nobody: there is no chat to name.
+        assert_eq!(
+            harness.apply(secret_chat_update(10, "secretChatStatePending")),
+            []
+        );
+        assert!(harness.store().secret_chat(10).is_some());
+    }
+
+    fn notification(id: i32) -> Value {
+        json!({"@type": "notification", "id": id, "date": 0, "is_silent": false,
+               "type": {"@type": "notificationTypeNewSecretChat"}})
+    }
+
+    /// The notification mirror follows TDLib's groups: added and removed
+    /// ones are published one by one, a notification of a group the reducer
+    /// does not know is dropped, and a full snapshot replaces the mirror and
+    /// says which ones went.
+    #[test]
+    fn notifications_follow_their_groups_and_snapshots() {
+        let mut harness = harness();
+        let key = |id| NotificationKey { group_id: 5, id };
+        let events = harness.apply(json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 5,
+            "type": {"@type": "notificationGroupTypeSecretChat"},
+            "chat_id": -40,
+            "added_notifications": [notification(1), notification(2)],
+            "removed_notification_ids": [],
+        }));
+        assert_eq!(
+            events,
+            [1, 2].map(|id| SemanticEvent::NotificationChanged {
+                key: key(id),
+                removed: false
+            })
+        );
+        assert!(harness.store().notification(key(2)).is_some());
+
+        let events = harness.apply(json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 5,
+            "type": {"@type": "notificationGroupTypeSecretChat"},
+            "chat_id": -40,
+            "added_notifications": [],
+            "removed_notification_ids": [1],
+        }));
+        assert_eq!(
+            events,
+            [SemanticEvent::NotificationChanged {
+                key: key(1),
+                removed: true
+            }]
+        );
+        assert!(harness.store().notification(key(1)).is_none());
+
+        // A notification of a group nobody reported is dropped.
+        let events = harness.apply(json!({
+            "@type": "updateNotification",
+            "notification_group_id": 6,
+            "notification": notification(9),
+        }));
+        assert_eq!(events, []);
+        assert!(harness
+            .store()
+            .notification(NotificationKey { group_id: 6, id: 9 })
+            .is_none());
+
+        // The snapshot holds only notification 3: 2 went, 3 is active.
+        let events = harness.apply(json!({
+            "@type": "updateActiveNotifications",
+            "groups": [{
+                "@type": "notificationGroup",
+                "id": 5,
+                "type": {"@type": "notificationGroupTypeSecretChat"},
+                "chat_id": -40,
+                "total_count": 1,
+                "notifications": [notification(3)],
+            }],
+        }));
+        assert_eq!(
+            events,
+            [SemanticEvent::NotificationsSynchronized {
+                removed: vec![key(2)],
+                active: vec![key(3)],
+            }]
+        );
+        assert!(harness.store().notification(key(2)).is_none());
+        assert!(harness.store().notification(key(3)).is_some());
+        assert!(harness.store().notifications_synchronized());
+    }
+
+    fn auth(state: &str) -> Value {
+        json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": state}})
+    }
+
+    /// A sign-out is the one `Closed` that came after `LoggingOut`. The auth
+    /// watch keeps only its latest value, so the reducer, which sees every
+    /// state, records it for good; and a closed client forgets what it
+    /// mirrored either way.
+    #[test]
+    fn a_log_out_is_remembered_past_the_close_that_follows_it() {
+        let mut harness = harness();
+        harness.apply(secret_chat_row(-40, 9));
+        harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .insert(test_message(1, 0, 7, false));
+
+        harness.apply(auth("authorizationStateLoggingOut"));
+        harness.apply(auth("authorizationStateClosed"));
+        assert!(harness
+            .reducer
+            .logged_out
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*harness.auth_rx.borrow(), AuthState::Closed);
+        assert!(harness.store().chat(-40).is_none());
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(1, 1)
+            .is_none());
+
+        // A close with no log-out before it is the client stopping.
+        let mut harness = self::harness();
+        harness.apply(auth("authorizationStateClosing"));
+        harness.apply(auth("authorizationStateClosed"));
+        assert!(!harness
+            .reducer
+            .logged_out
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*harness.auth_rx.borrow(), AuthState::Closed);
+    }
+
+    /// The reducer's task ends at `Closed`, whatever follows it.
+    #[tokio::test]
+    async fn the_reducer_stops_at_the_close() {
+        let harness = harness();
+        let (updates_tx, updates) = mpsc::unbounded_channel();
+        updates_tx
+            .send(auth("authorizationStateClosed"))
+            .expect("queued");
+        updates_tx.send(secret_chat_row(-40, 9)).expect("queued");
+        let store = Arc::clone(&harness.reducer.writer.store);
+        tokio::time::timeout(PATIENCE, run(harness.reducer, updates))
+            .await
+            .expect("the reducer kept running after the close");
+        assert!(
+            store.chat(-40).is_none(),
+            "an update after the close was applied"
+        );
+    }
+
+    /// Consumers re-read the store when an event arrives, so every event
+    /// must find the store already holding what it announces.
+    #[test]
+    fn every_event_finds_the_store_already_written() {
+        let mut harness = harness();
+        let events = harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": 3, "type": {"@type": "chatTypePrivate", "user_id": 3},
+                     "title": "Ann"},
+        }));
+        assert_eq!(events, [SemanticEvent::ChatUpdated { chat_id: 3 }]);
+        assert!(harness.store().chat(3).is_some());
+
+        let events =
+            harness.apply(json!({"@type": "updateChatTitle", "chat_id": 3, "title": "Anna"}));
+        assert!(
+            events.contains(&SemanticEvent::ChatUpdated { chat_id: 3 }),
+            "{events:?}"
+        );
+        assert_eq!(
+            harness.store().chat(3).map(|chat| chat.title),
+            Some("Anna".to_owned())
+        );
+
+        let events = harness.apply(json!({
+            "@type": "updateUser",
+            "user": {"@type": "user", "id": 3, "first_name": "Anna", "last_name": "",
+                     "type": {"@type": "userTypeRegular"}, "status": {"@type": "userStatusEmpty"}},
+        }));
+        assert!(
+            events.contains(&SemanticEvent::UserUpdated { user_id: 3 }),
+            "{events:?}"
+        );
+        assert_eq!(
+            harness.store().user(3).map(|user| user.first_name),
+            Some("Anna".to_owned())
+        );
+
+        // A deletion TDLib makes only from its cache is no news and leaves
+        // the message cache alone.
+        harness.reducer.messages.lock_unpoisoned().insert(Message {
+            chat_id: 3,
+            ..test_message(5, 0, 3, false)
+        });
+        let events = harness.apply(json!({
+            "@type": "updateDeleteMessages", "chat_id": 3, "message_ids": [5],
+            "is_permanent": false, "from_cache": true,
+        }));
+        assert_eq!(events, []);
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(3, 5)
+            .is_some());
+        let events = harness.apply(json!({
+            "@type": "updateDeleteMessages", "chat_id": 3, "message_ids": [5],
+            "is_permanent": true, "from_cache": false,
+        }));
+        assert_eq!(
+            events,
+            [SemanticEvent::HistoryChanged {
+                chat_id: 3,
+                change: HistoryChange::Deleted(vec![5])
+            }]
+        );
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(3, 5)
+            .is_none());
     }
 
     fn bootstrap(auth_rx: watch::Receiver<AuthState>) -> BootstrapConfig {
