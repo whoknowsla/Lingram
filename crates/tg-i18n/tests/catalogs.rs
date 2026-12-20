@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 use fluent_syntax::ast;
@@ -24,11 +25,16 @@ struct Parsed {
     references: BTreeSet<String>,
 }
 
-fn catalogs() -> Vec<(&'static str, Messages)> {
-    tg_i18n::sources()
-        .iter()
-        .map(|(code, files)| (*code, messages(code, files)))
-        .collect()
+/// Every language's messages and the variables each reads, parsed once for
+/// all the tests in this binary.
+fn catalogs() -> &'static [(&'static str, Messages)] {
+    static CATALOGS: LazyLock<Vec<(&'static str, Messages)>> = LazyLock::new(|| {
+        tg_i18n::sources()
+            .iter()
+            .map(|(code, files)| (*code, messages(code, files)))
+            .collect()
+    });
+    &CATALOGS
 }
 
 fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
@@ -158,7 +164,7 @@ fn english<'a>(catalogs: &'a [(&'static str, Messages)]) -> &'a Messages {
 #[test]
 fn every_language_translates_every_english_message() {
     let catalogs = catalogs();
-    let english = english(&catalogs);
+    let english = english(catalogs);
     for (code, messages) in &catalogs[1..] {
         let missing: Vec<&String> = english
             .keys()
@@ -647,10 +653,30 @@ fn arguments(rest: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn all_calls() -> Vec<Call> {
-    workspace_sources()
+/// Every `t!` call in the workspace's sources, scanned once for all the
+/// tests in this binary.
+fn all_calls() -> &'static [Call] {
+    static CALLS: LazyLock<Vec<Call>> = LazyLock::new(|| {
+        workspace_sources()
+            .iter()
+            .flat_map(|path| calls_in(path, &std::fs::read_to_string(path).unwrap()))
+            .collect()
+    });
+    &CALLS
+}
+
+/// Each call as (message, variables, where), for comparing the scanner's
+/// findings with what a test expects.
+fn summary(calls: &[Call]) -> Vec<(&str, Vec<&str>, &str)> {
+    calls
         .iter()
-        .flat_map(|path| calls_in(path, &std::fs::read_to_string(path).unwrap()))
+        .map(|call| {
+            (
+                call.id.as_str(),
+                call.args.iter().map(String::as_str).collect(),
+                call.at.as_str(),
+            )
+        })
         .collect()
 }
 
@@ -659,7 +685,7 @@ fn every_call_names_an_english_message_and_gives_its_variables() {
     let catalogs = catalogs();
     let mut problems = Vec::new();
     for call in all_calls() {
-        for (code, messages) in &catalogs {
+        for (code, messages) in catalogs {
             let Some(variables) = messages.get(&call.id) else {
                 if *code == "en" {
                     problems.push(format!("{}: no message {}", call.at, call.id));
@@ -680,11 +706,11 @@ fn every_call_names_an_english_message_and_gives_its_variables() {
 
 #[test]
 fn every_english_message_is_used() {
-    let used: BTreeSet<String> = all_calls().into_iter().map(|call| call.id).collect();
+    let used: BTreeSet<&str> = all_calls().iter().map(|call| call.id.as_str()).collect();
     let catalogs = catalogs();
-    let unused: Vec<&String> = english(&catalogs)
+    let unused: Vec<&String> = english(catalogs)
         .keys()
-        .filter(|id| !used.contains(*id) && !INTERNAL.contains(&id.as_str()))
+        .filter(|id| !used.contains(id.as_str()) && !INTERNAL.contains(&id.as_str()))
         .collect();
     assert!(unused.is_empty(), "unused messages: {unused:?}");
 }
@@ -773,16 +799,7 @@ macro_rules! forward { ($id:literal) => { t!($id) }; }
 fn f<'a>(x: &'a str) -> String { t!("four", name = x) }
 "####;
     let calls = calls_in(Path::new("x.rs"), text);
-    let found: Vec<(&str, Vec<&str>, &str)> = calls
-        .iter()
-        .map(|call| {
-            (
-                call.id.as_str(),
-                call.args.iter().map(String::as_str).collect(),
-                call.at.as_str(),
-            )
-        })
-        .collect();
+    let found = summary(&calls);
     assert_eq!(
         found,
         [
@@ -804,16 +821,7 @@ let b = t!(r#"hashed"#);
 let s = "\ş"; let c = t!("after", name = s);
 "####;
     let calls = calls_in(Path::new("x.rs"), text);
-    let found: Vec<(&str, Vec<&str>, &str)> = calls
-        .iter()
-        .map(|call| {
-            (
-                call.id.as_str(),
-                call.args.iter().map(String::as_str).collect(),
-                call.at.as_str(),
-            )
-        })
-        .collect();
+    let found = summary(&calls);
     assert_eq!(
         found,
         [
