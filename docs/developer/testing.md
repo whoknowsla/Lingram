@@ -129,13 +129,36 @@ debug information).
 cargo install --locked cargo-mutants
 export TDJSON_LIB_DIR="$PWD/third_party/td/tdlib-install/lib"
 cargo mutants --list | wc -l                       # how many mutants there are
-cargo mutants -j 6 --output /tmp/lingram-mutants   # all of them: hours
-cargo mutants -j 6 --output /tmp/lingram-mutants --iterate   # retest only what was missed
+cargo mutants -f crates/tg-core/src/permissions.rs # one file
 cargo mutants -f crates/tg-core/src/permissions.rs --re 'send_rights'  # one function
 ```
 
+Some mutants make a test allocate without end (a loop that no longer
+advances, pushing forever), and one such test reached 40 GB. On a desktop
+that brings in the kernel's out-of-memory killer, and systemd then stops
+the whole terminal the run was started from. So run anything longer than a
+single file in its own memory-limited unit, from a clean worktree of the
+commit under test (cargo-mutants copies the working tree as it is,
+uncommitted changes included):
+
+```sh
+git worktree add --detach ../lingram-mutants HEAD
+systemd-run --user --unit=lingram-mutants --working-directory="$PWD/../lingram-mutants" \
+    -p MemoryMax=40G -p MemorySwapMax=0 -p OOMPolicy=continue \
+    --setenv=PATH="$PATH" --setenv=TDJSON_LIB_DIR="$TDJSON_LIB_DIR" \
+    sh -c 'exec cargo mutants -j 6 --output /tmp/lingram-mutants > /tmp/lingram-mutants.log 2>&1'
+```
+
+A test the limit kills counts as caught, and `OOMPolicy=continue` keeps
+the run going. `--iterate` in the same command retests only what was
+missed last time. The worktree has its own sources but cargo-mutants
+builds each copy in a target directory of its own, so it shares nothing
+with the checkout's `target/`.
+
 `TDJSON_LIB_DIR` is needed because cargo-mutants builds in copies of the
-tree that leave out what `.gitignore` names, `third_party/` included. The
+tree that leave out what `.gitignore` names, `third_party/` included.
+`.cargo/mutants.toml` lists only exclusions, so `-f` narrows a run to the
+files named. The
 results are in `OUTPUT/mutants.out/`: `missed.txt` lists the surviving
 edits, `caught.txt` the ones a test noticed. A new test for a missed
 mutant is proven by running the `-f … --re …` line again and seeing it

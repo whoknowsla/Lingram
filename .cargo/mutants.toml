@@ -5,13 +5,10 @@
 #
 # The four crates without GTK hold the decisions and the words; tg-gtk's
 # mutants mostly survive only because its widgets need a display, so it is
-# left out.
-examine_globs = [
-    "crates/tg-core/src/**",
-    "crates/tg-summary/src/**",
-    "crates/td-client/src/**",
-    "crates/tg-i18n/src/**",
-]
+# left out, and with it everything that is not one of those crates' code.
+# Only exclusions are listed here, so that `cargo mutants -f FILE` on the
+# command line narrows the run to that file (examine globs given here
+# would be added to it instead).
 exclude_globs = ["crates/tg-gtk/**", "build-support/**"]
 
 # Each mutant is tested by its own package's tests. The copies cargo-mutants

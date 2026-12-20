@@ -725,8 +725,7 @@ fn only_crate_sources_are_scanned_wherever_the_checkout_is() {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let scan = RemoveOnDrop(
-        Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("scan-{}-{nanos}", std::process::id())),
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("scan-{}-{nanos}", std::process::id())),
     );
     let root = scan.0.join("src/checkout");
     let crates = root.join("crates");
