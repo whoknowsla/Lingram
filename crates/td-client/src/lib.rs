@@ -848,6 +848,93 @@ mod tests {
         rx
     }
 
+    /// Records every field of every event and span, as text.
+    struct Recorded(Arc<Mutex<Vec<String>>>);
+
+    struct Fields<'a>(&'a mut Vec<String>);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Recorded {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            attributes.record(&mut Fields(&mut self.0.lock().unwrap()));
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            values.record(&mut Fields(&mut self.0.lock().unwrap()));
+        }
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Fields(&mut self.0.lock().unwrap()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Only a request's `@type` is logged, never what it carries: a
+    /// password, a phone number or a message text in a trace line is in the
+    /// hands of anyone who runs with `RUST_LOG=trace`. Every path that logs
+    /// is driven with a marker in its payload: a refused request of each
+    /// kind, a request put on the wire, a detached request's error, a
+    /// message nobody can route and an update for a client already gone.
+    #[test]
+    fn no_log_line_carries_what_a_request_or_an_answer_holds() {
+        const MARKER: &str = "s3cr3t-payload-marker";
+        let carrying = || json!({"@type": "checkAuthenticationPassword", "password": MARKER});
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Recorded(Arc::clone(&lines)), || {
+            let refusing = TdHandle::refusing();
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a test executor");
+            assert!(executor.block_on(refusing.send_raw(carrying())).is_err());
+            assert!(executor.block_on(refusing.send_secret(carrying())).is_err());
+            refusing.send_detached(carrying());
+
+            let runtime = detached_runtime();
+            let handle = TdHandle {
+                client_id: 1,
+                inner: Arc::clone(&runtime.inner),
+            };
+            let mut request = carrying();
+            handle.dispatch(
+                &mut request,
+                Reply::Detached("checkAuthenticationPassword".into()),
+                |_| {},
+            );
+            let extra = request["@extra"].as_u64().expect("stamped");
+            deliver(
+                &runtime.inner,
+                json!({"@type": "error", "code": 400, "message": "PASSWORD_HASH_INVALID",
+                       "@extra": extra, "@client_id": 1, "echo": MARKER}),
+            );
+            deliver(
+                &runtime.inner,
+                json!({"@type": "updateNewMessage", "message": {"text": MARKER}}),
+            );
+            deliver(
+                &runtime.inner,
+                json!({"@type": "updateNewMessage", "@client_id": 99, "message": {"text": MARKER}}),
+            );
+        });
+        let lines = lines.lock().unwrap();
+        // Each path logged something, and named the request or object.
+        let mentioning = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+        assert!(mentioning("checkAuthenticationPassword") >= 5, "{lines:#?}");
+        assert!(mentioning("PASSWORD_HASH_INVALID") >= 1, "{lines:#?}");
+        assert!(mentioning("updateNewMessage") >= 1, "{lines:#?}");
+        assert!(mentioning("client_id=99") >= 1, "{lines:#?}");
+        let leaked: Vec<&String> = lines.iter().filter(|line| line.contains(MARKER)).collect();
+        assert!(leaked.is_empty(), "{leaked:#?}");
+    }
+
     #[test]
     fn messages_are_routed_by_what_they_carry() {
         assert_eq!(
