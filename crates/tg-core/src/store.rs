@@ -1417,11 +1417,20 @@ mod tests {
         writer.set_option("my_id", &serde_json::json!({"value": "777"}));
         writer.set_option("message_text_length_max", &serde_json::json!({"value": 99}));
         writer.set_chat_folders(Vec::new());
-        // Everything above is there to be forgotten.
+        // Everything above is there to be forgotten — and is there first.
         assert!(store.chat(7).is_some() && store.call_signals_after(14, 0).len() == 1);
         assert!(store.notification(key).is_some() && store.my_id() == 777);
         assert_eq!(store.chats_with_peer(3), [7]);
         assert!(writer.notification_group(16).is_some());
+        assert!(store.with_chat_list(ChatListKey::Main, |list| {
+            !list.is_empty() && list.contains(7) && list.position_of(7) == Some(0)
+        }));
+        assert!(store.supergroup(11).is_some() && store.basic_group(12).is_some());
+        assert!(store.file(13).is_some());
+        assert!(store.call(14).is_some() && store.calls().len() == 1);
+        assert!(store.group_call(15).is_some());
+        assert_eq!(store.group_call_participants(15).len(), 1);
+        assert_eq!(store.notifications().len(), 1);
 
         writer.clear();
 
@@ -1448,6 +1457,60 @@ mod tests {
         // The person's refusal went too: the same chat, back, records again.
         writer.upsert_chat(chat_with_person_3("Alice", serde_json::Value::Null));
         assert!(store.send_rights(7).voice);
+    }
+
+    /// A group seen before reports a change of its own; the first sighting
+    /// does not, as nothing watches a group it has not seen. A position
+    /// reports whether it moved the chat in its list.
+    #[test]
+    fn writers_report_only_real_changes() {
+        use crate::types::{BasicGroup, ChatPosition, Supergroup};
+        let (_store, writer) = StoreWriter::for_test();
+        let group = |status: &str| {
+            Supergroup::parse(&serde_json::json!({"id": 11, "status": {"@type": status}}))
+        };
+        assert!(!writer.upsert_supergroup(group("chatMemberStatusMember")));
+        assert!(!writer.upsert_supergroup(group("chatMemberStatusMember")));
+        assert!(writer.upsert_supergroup(group("chatMemberStatusLeft")));
+        let basic = |status: &str| {
+            BasicGroup::parse(&serde_json::json!({"id": 12, "status": {"@type": status}}))
+        };
+        assert!(!writer.upsert_basic_group(basic("chatMemberStatusMember")));
+        assert!(!writer.upsert_basic_group(basic("chatMemberStatusMember")));
+        assert!(writer.upsert_basic_group(basic("chatMemberStatusLeft")));
+        let at = |order: &str| {
+            ChatPosition::parse(&serde_json::json!({
+                "list": {"@type": "chatListMain"}, "order": order, "is_pinned": false,
+            }))
+        };
+        assert!(writer.set_position(7, &at("10")));
+        assert!(!writer.set_position(7, &at("10")));
+        assert!(writer.set_position(7, &at("0")));
+    }
+
+    /// A sender is named from the store: a person by name, a chat posting
+    /// as itself by title; a forward by its origin, a hidden user by the
+    /// name the origin carries.
+    #[test]
+    fn senders_and_forward_origins_are_named_from_the_store() {
+        let (store, writer) = StoreWriter::for_test();
+        writer.upsert_user(crate::types::test_user(3, "Alice", "Lee"));
+        writer.upsert_chat(crate::types::test_chat(-100, "News"));
+        let mut message = crate::types::test_message(1, 0, 3, false);
+        assert_eq!(store.sender_name(&message), "Alice Lee");
+        message.sender_user_id = None;
+        message.sender_chat_id = Some(-100);
+        assert_eq!(store.sender_name(&message), "News");
+        assert_eq!(
+            store.forward_source_name(&ForwardOrigin::User(3)),
+            "Alice Lee"
+        );
+        assert_eq!(
+            store.forward_source_name(&ForwardOrigin::HiddenUser {
+                name: "Anon".into()
+            }),
+            "Anon"
+        );
     }
 
     /// `my_id` is an int64, which TDLib writes as a JSON string; the limits
