@@ -433,6 +433,39 @@ mod tests {
     use super::*;
     use crate::types::SecretChatId;
 
+    /// One control is reason enough to show the call controls at all.
+    #[test]
+    fn any_single_call_control_counts() {
+        assert!(!CallControls::default().any());
+        assert!(CallControls {
+            voice: true,
+            video: false
+        }
+        .any());
+        assert!(CallControls {
+            voice: false,
+            video: true
+        }
+        .any());
+        assert!(!CallChoices::default().any());
+        for choices in [
+            CallChoices {
+                voice: true,
+                ..CallChoices::default()
+            },
+            CallChoices {
+                video: true,
+                ..CallChoices::default()
+            },
+            CallChoices {
+                video_chat: true,
+                ..CallChoices::default()
+            },
+        ] {
+            assert!(choices.any(), "{choices:?}");
+        }
+    }
+
     const ME: UserId = 7;
     const THEM: UserId = 11;
 

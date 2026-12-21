@@ -1126,6 +1126,43 @@ mod tests {
         assert_eq!(ids.len(), Command::ALL.len());
     }
 
+    /// A category's id names its settings page, so each has its own.
+    #[test]
+    fn every_category_has_its_own_id() {
+        let ids: std::collections::HashSet<_> = Category::ALL.iter().map(|c| c.id()).collect();
+        assert_eq!(ids.len(), Category::ALL.len());
+        assert_eq!(Category::General.id(), "general");
+    }
+
+    /// Where text may have focus, Control with a key a text field uses is
+    /// refused, but adding Alt makes it a chord no field claims.
+    #[test]
+    fn a_text_field_keeps_its_own_control_keys_but_not_control_alt() {
+        assert!(!accepts(Command::Attach, &chord("<Control>c")));
+        assert!(!accepts(Command::Attach, &chord("<Control><Shift>z")));
+        assert!(accepts(Command::Attach, &chord("<Control><Alt>c")));
+    }
+
+    #[test]
+    fn a_modifier_alone_is_half_a_chord_and_the_first_bound_command_answers() {
+        assert!(Chord::new("Control_L", true, false, false).is_modifier_only());
+        assert!(!chord("<Control>k").is_modifier_only());
+        let keymap = Keymap::default();
+        let attach = Command::Attach.default_chord();
+        assert_eq!(
+            keymap.command_among(&attach, &[Command::AnswerCall, Command::Attach]),
+            Some(Command::AnswerCall)
+        );
+        assert_eq!(
+            keymap.command_among(&attach, &[Command::Attach]),
+            Some(Command::Attach)
+        );
+        assert_eq!(
+            keymap.command_among(&chord("<Control><Alt>F12"), &Command::ALL),
+            None
+        );
+    }
+
     #[test]
     fn every_default_obeys_its_own_rules() {
         for command in Command::ALL {

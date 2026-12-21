@@ -552,6 +552,64 @@ mod tests {
         assert_eq!(req.offset, -(PAGE_SIZE / 2));
     }
 
+    /// A chat read to its end, or one never read, opens at its newest
+    /// message, not around a read marker.
+    #[test]
+    fn a_read_or_never_read_chat_opens_at_its_newest_message() {
+        for (last_read, last) in [(80, 80), (0, 80)] {
+            let mut loader = HistoryLoader::new();
+            let req = loader.begin_initial(last_read, Some(last)).unwrap();
+            assert_eq!((req.from_message_id, req.offset), (0, 0), "{last_read}");
+        }
+    }
+
+    /// The first load stops once the window holds its target, and gives up
+    /// after a bounded number of short pages.
+    #[test]
+    fn the_initial_load_stops_at_its_target_and_its_attempts() {
+        let mut loader = HistoryLoader::new();
+        let req = loader.begin_initial(0, Some(1000)).unwrap();
+        let target = 1000 - INITIAL_TARGET as i64;
+        assert!(loader
+            .apply_initial(&req, ((target + 1)..=1000).rev().map(msg).collect())
+            .is_none());
+        assert_eq!(loader.window.message_count(), INITIAL_TARGET);
+
+        let mut loader = HistoryLoader::new();
+        let mut request = loader.begin_initial(0, Some(1000));
+        let mut next = 1000;
+        let mut asked = 0;
+        while let Some(req) = request.take() {
+            asked += 1;
+            request = loader.apply_initial(&req, vec![msg(next)]);
+            next -= 1;
+        }
+        assert_eq!(asked, INITIAL_MAX_ATTEMPTS);
+    }
+
+    /// A failed request frees the loader for the next one; a failure of a
+    /// request it is not waiting on leaves the one it is waiting on.
+    #[test]
+    fn a_failed_request_frees_the_loader_and_a_stale_failure_does_not() {
+        let mut loader = HistoryLoader::new();
+        load_initial(
+            &mut loader,
+            0,
+            Some(100),
+            (51..=100).rev().map(msg).collect(),
+        );
+        let older = loader.begin_older().expect("an older page");
+        let stale = HistoryRequest {
+            from_message_id: 7,
+            ..older
+        };
+        loader.abort(&stale);
+        assert!(loader.is_loading());
+        loader.abort(&older);
+        assert!(!loader.is_loading());
+        assert_eq!(loader.begin_older(), Some(older));
+    }
+
     #[test]
     fn single_flight_guard() {
         let mut loader = HistoryLoader::new();
