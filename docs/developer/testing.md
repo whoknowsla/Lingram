@@ -90,7 +90,17 @@ or only on its author's machine reports nothing. So every test:
 - waits for an observable event with a deadline, never for a fixed time: a
   fixed sleep is too short on a loaded machine and wasted on an idle one;
 - passes in any language and time zone: user-visible text is compared with
-  `t!`, and times are computed from explicit inputs.
+  `t!`, and times are computed from explicit inputs;
+- reads log lines only after deciding again whether they reach its
+  subscriber. `tracing` decides that once per line of code, for every
+  thread, and another test that first reaches the same line while
+  `tracing::subscriber::with_default` is installing this test's subscriber
+  leaves the line skipped for it. So a test that reads what was logged
+  reaches every line once, calls `tracing::callsite::rebuild_interest_cache`
+  with its subscriber in place, and reads only what the second pass logs
+  (`td-client`'s `no_log_line_carries_what_a_request_or_an_answer_holds`,
+  `tg-gtk`'s `a_panic_while_logging_stays_inside_the_guard`). A line no
+  other test reaches needs none of this.
 
 These are checked by running the already-built test binaries in random
 order, several suites at once, one thread at a time, from other
