@@ -172,7 +172,9 @@ mod tests {
     /// that second panic unwind out of the guard either.
     #[test]
     fn a_panic_while_logging_stays_inside_the_guard() {
-        struct Failing;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        struct Failing(Arc<AtomicUsize>);
         impl tracing::Subscriber for Failing {
             fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
                 true
@@ -183,15 +185,30 @@ mod tests {
             fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
             fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
             fn event(&self, _: &tracing::Event<'_>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
                 panic!("the subscriber failed");
             }
             fn enter(&self, _: &tracing::span::Id) {}
             fn exit(&self, _: &tracing::span::Id) {}
         }
-        let answer = tracing::subscriber::with_default(Failing, || {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let answer = tracing::subscriber::with_default(Failing(Arc::clone(&reached)), || {
+            // The tests beside this one reach the same log line with no
+            // subscriber, and one that does so while this subscriber is
+            // being installed leaves the line skipped for it. Reaching the
+            // line once and deciding again with this subscriber in place
+            // makes the second call the one under test.
+            guard("test", 0, || -> i32 { panic!("malformed event") });
+            tracing::callsite::rebuild_interest_cache();
+            reached.store(0, Ordering::SeqCst);
             guard("test", 0, || -> i32 { panic!("malformed event") })
         });
         assert_eq!(answer, 0);
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            1,
+            "the subscriber logged the panic"
+        );
     }
 
     /// A name without its NUL would send `dlsym` past the end of the slice;
