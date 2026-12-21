@@ -295,7 +295,11 @@ mod tests {
             assert!(window.is_visible());
 
             crate::test_support::close_menu(&popover);
-            assert!(!focus_is_inside_popover(&window));
+            assert!(
+                pump_until(&context, limit, || !focus_is_inside_popover(&window)),
+                "a closed menu leaves the window's focus, focused now: {:?}",
+                GtkWindowExt::focus(&window).map(|widget| widget.type_().name())
+            );
             assert!(press(&escape, Key::Escape, ModifierType::empty()));
             assert!(
                 !window.is_visible(),
