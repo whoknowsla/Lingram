@@ -23,8 +23,12 @@ gitignore = true
 timeout_multiplier = 3.0
 # The same in a build: a loop in a `const fn` that a constant evaluates
 # (`secret::strictly_ascending`) is run by the compiler, and an endless one
-# never finishes building.
-build_timeout_multiplier = 3.0
+# never finishes building. The limit is generous because each of the `-j`
+# copies builds from scratch for its first mutant, all of them at once: with
+# six jobs those first builds take about three times the baseline build,
+# and at 3.0 they timed out. A mutant that times out while building was
+# never tested and is not a detection; testing.md says how to rerun it.
+build_timeout_multiplier = 10.0
 
 # Lints that deny would make a mutant fail to build instead of being tested.
 cap_lints = true

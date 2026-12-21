@@ -209,6 +209,12 @@ mutant is proven by running the `-f … --re …` line again and seeing it
 reported as caught. Some mutants are equivalent (the edit changes nothing
 observable, such as a capacity hint), and those are left missed.
 
+`timeout.txt` mixes two different things. A mutant whose tests ran out of
+time made them loop, which counts as caught. A mutant whose build ran out
+of time was never tested at all: `outcomes.json` shows its last phase as
+`Build`. Rerun those alone, one job at a time, before counting them, with
+`cargo mutants -j 1 -f FILE --re 'FUNCTION'`.
+
 No CI job runs it: a full run takes hours.
 
 ## Ignored diagnostics and process globals
