@@ -662,9 +662,65 @@ mod tests {
     fn the_prompt_states_the_rule_a_refused_key_will_not() {
         let prompt = shortcut_capture_prompt(Command::SearchChats);
         assert!(prompt.contains("Control or Alt"), "{prompt}");
-        assert!(prompt.contains("Control K"), "{prompt}");
+        assert_eq!(
+            prompt,
+            t!(
+                "shortcuts-capture-prompt-modified",
+                command = shortcut_command_label(Command::SearchChats),
+                default = "Control K"
+            )
+        );
         let prompt = shortcut_capture_prompt(Command::Reply);
         assert!(!prompt.contains("Control or Alt"), "{prompt}");
+        assert_eq!(
+            prompt,
+            t!(
+                "shortcuts-capture-prompt",
+                command = shortcut_command_label(Command::Reply),
+                default = "R"
+            )
+        );
+    }
+
+    /// The history list's key help is its description, the first thing
+    /// Orca reads about the keys there. Every key is in it, in a fixed
+    /// order, with the chord the user has; a command whose key another one
+    /// took drops out, and nothing else changes.
+    #[test]
+    fn the_history_help_names_every_key_in_order() {
+        let help = |reply: Option<&str>, edit: &str| {
+            let mut keys = vec![t!("shortcuts-history-move")];
+            keys.extend(reply.map(|chord| t!("shortcuts-history-reply", chord = chord)));
+            keys.extend([
+                t!("shortcuts-history-edit", chord = edit),
+                t!("shortcuts-history-forward", chord = "F"),
+                t!("shortcuts-history-open-comments", chord = "C"),
+                t!("shortcuts-history-space"),
+                t!("shortcuts-history-select-messages", chord = "Control Space"),
+                t!("shortcuts-history-delete", chord = "Delete"),
+                t!("shortcuts-history-copy-text", chord = "Control C"),
+                t!("shortcuts-history-save-file", chord = "Control S"),
+                t!("shortcuts-history-record-voice", chord = "Control R"),
+                t!("shortcuts-history-retry-send", chord = "F5"),
+                t!("shortcuts-history-read-text", chord = "Control Enter"),
+                t!("shortcuts-history-enter"),
+                t!("shortcuts-history-jump-to-newest", chord = "Control End"),
+            ]);
+            t!("shortcuts-history-description", keys = keys.join(", "))
+        };
+        assert_eq!(
+            history_key_description(&Keymap::default()),
+            help(Some("R"), "E")
+        );
+        let mut overrides = Overrides::default();
+        assert_eq!(
+            overrides.assign(Command::Edit, chord("r")),
+            Some(vec![Command::Reply])
+        );
+        assert_eq!(
+            history_key_description(&Keymap::new(&overrides)),
+            help(None, "R")
+        );
     }
 
     #[test]
@@ -680,10 +736,33 @@ mod tests {
             taking.contains("which will be left without one"),
             "{taking}"
         );
+        let search = shortcut_command_label(Command::SearchChats);
+        assert_eq!(
+            taking,
+            [
+                t!("shortcuts-held", chord = "Control K"),
+                t!("shortcuts-held-takes", commands = search.clone(), count = 1),
+                t!("shortcuts-held-confirm"),
+            ]
+            .join(" ")
+        );
         let sharing = shortcut_held(&keymap, Command::MuteMicrophone, &chord("<Control>k"));
         assert!(
             sharing.contains("Outside calls it stays the shortcut for Search chats"),
             "{sharing}"
+        );
+        assert_eq!(
+            sharing,
+            [
+                t!("shortcuts-held", chord = "Control K"),
+                t!(
+                    "shortcuts-held-shared-outside-calls",
+                    commands = search,
+                    count = 1
+                ),
+                t!("shortcuts-held-confirm"),
+            ]
+            .join(" ")
         );
         let shared = shortcut_held(&keymap, Command::EmojiPicker, &chord("<Control><Shift>m"));
         assert!(
