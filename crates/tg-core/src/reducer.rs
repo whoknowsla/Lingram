@@ -1807,6 +1807,255 @@ mod tests {
             .is_none());
     }
 
+    fn text_message(chat_id: ChatId, id: MessageId) -> Value {
+        json!({
+            "@type": "message", "id": id, "chat_id": chat_id,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 3},
+            "date": 1_700_000_000, "is_outgoing": false,
+            "content": {"@type": "messageText",
+                        "text": {"@type": "formattedText", "text": "hi", "entities": []}},
+        })
+    }
+
+    /// Every update the reducer handles reaches the store and is published:
+    /// none is dropped on the way, which a consumer re-reading the store
+    /// would never notice.
+    #[test]
+    fn every_update_kind_is_written_and_published() {
+        let mut harness = harness();
+        harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": 3, "type": {"@type": "chatTypePrivate", "user_id": 3},
+                     "title": "Ann"},
+        }));
+        harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": -100,
+                     "type": {"@type": "chatTypeSupergroup", "supergroup_id": 11, "is_channel": false},
+                     "title": "Club"},
+        }));
+        harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": -12,
+                     "type": {"@type": "chatTypeBasicGroup", "basic_group_id": 12},
+                     "title": "Team"},
+        }));
+        harness.apply(json!({
+            "@type": "updateUser",
+            "user": {"@type": "user", "id": 3, "first_name": "Ann", "last_name": "",
+                     "type": {"@type": "userTypeRegular"}, "status": {"@type": "userStatusEmpty"}},
+        }));
+        harness.apply(
+            json!({"@type": "updateSupergroup", "supergroup": {"@type": "supergroup", "id": 11,
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0}}}),
+        );
+        harness.apply(
+            json!({"@type": "updateBasicGroup", "basic_group": {"@type": "basicGroup", "id": 12,
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0}}}),
+        );
+        harness.apply(
+            json!({"@type": "updateNotificationGroup", "notification_group_id": 16,
+            "type": {"@type": "notificationGroupTypeMessages"}, "chat_id": 3,
+            "notification_settings_chat_id": 3, "notification_sound_id": "0", "total_count": 0,
+            "added_notifications": [], "removed_notification_ids": []}),
+        );
+        let main = json!({"@type": "chatPosition", "list": {"@type": "chatListMain"},
+                          "order": "10", "is_pinned": false});
+        let mut failed = text_message(3, 62);
+        failed["sending_state"] = json!({"@type": "messageSendingStateFailed",
+            "error": {"@type": "error", "code": 420, "message": "FLOOD"}, "can_retry": false});
+        let updates = [
+            json!({"@type": "updateNotification", "notification_group_id": 16,
+                   "notification": {"@type": "notification", "id": 1, "date": 0, "is_silent": false,
+                                    "type": {"@type": "notificationTypeNewSecretChat"}}}),
+            json!({"@type": "updateChatFolders", "chat_folders": [], "main_chat_list_position": 0,
+                   "are_tags_enabled": false}),
+            json!({"@type": "updateChatPhoto", "chat_id": 3, "photo": {"@type": "chatPhotoInfo",
+                   "small": {"@type": "file", "id": 40}, "big": {"@type": "file", "id": 41}}}),
+            json!({"@type": "updateChatPosition", "chat_id": 3, "position": main}),
+            json!({"@type": "updateChatLastMessage", "chat_id": 3,
+                   "last_message": text_message(3, 50), "positions": [main]}),
+            json!({"@type": "updateChatDraftMessage", "chat_id": 3, "positions": [main],
+                   "draft_message": {"@type": "draftMessage", "date": 1,
+                       "input_message_text": {"@type": "inputMessageText",
+                           "text": {"@type": "formattedText", "text": "draft", "entities": []}}}}),
+            json!({"@type": "updateChatReadInbox", "chat_id": 3, "last_read_inbox_message_id": 50,
+                   "unread_count": 2}),
+            json!({"@type": "updateChatReadOutbox", "chat_id": 3, "last_read_outbox_message_id": 50}),
+            json!({"@type": "updateChatUnreadMentionCount", "chat_id": 3, "unread_mention_count": 2}),
+            json!({"@type": "updateChatUnreadReactionCount", "chat_id": 3, "unread_reaction_count": 2}),
+            json!({"@type": "updateMessageMentionRead", "chat_id": 3, "message_id": 50,
+                   "unread_mention_count": 1}),
+            json!({"@type": "updateMessageUnreadReactions", "chat_id": 3, "message_id": 50,
+                   "unread_reactions": [], "unread_reaction_count": 1}),
+            json!({"@type": "updateChatNotificationSettings", "chat_id": 3,
+                   "notification_settings": {"@type": "chatNotificationSettings",
+                       "use_default_mute_for": false, "mute_for": 3600}}),
+            json!({"@type": "updateScopeNotificationSettings",
+                   "scope": {"@type": "notificationSettingsScopeGroupChats"},
+                   "notification_settings": {"@type": "scopeNotificationSettings", "mute_for": 3600}}),
+            json!({"@type": "updateChatIsMarkedAsUnread", "chat_id": 3, "is_marked_as_unread": true}),
+            json!({"@type": "updateChatPermissions", "chat_id": -100,
+                   "permissions": {"@type": "chatPermissions", "can_send_basic_messages": false}}),
+            json!({"@type": "updateChatActionBar", "chat_id": 3,
+                   "action_bar": {"@type": "chatActionBarReportSpam", "can_unarchive": false}}),
+            json!({"@type": "updateChatBlockList", "chat_id": 3,
+                   "block_list": {"@type": "blockListMain"}}),
+            json!({"@type": "updateForumTopicInfo", "info": {"@type": "forumTopicInfo",
+                   "chat_id": -100, "forum_topic_id": 7, "name": "News"}}),
+            json!({"@type": "updateChatViewAsTopics", "chat_id": -100, "view_as_topics": true}),
+            json!({"@type": "updateChatMessageAutoDeleteTime", "chat_id": 3,
+                   "message_auto_delete_time": 86400}),
+            json!({"@type": "updateUserFullInfo", "user_id": 3, "user_full_info": {
+                   "@type": "userFullInfo", "has_restricted_voice_and_video_note_messages": true}}),
+            json!({"@type": "updateSupergroup", "supergroup": {"@type": "supergroup", "id": 11,
+                   "status": {"@type": "chatMemberStatusLeft"}}}),
+            json!({"@type": "updateBasicGroup", "basic_group": {"@type": "basicGroup", "id": 12,
+                   "status": {"@type": "chatMemberStatusLeft"}}}),
+            json!({"@type": "updateUserStatus", "user_id": 3,
+                   "status": {"@type": "userStatusOnline", "expires": 1}}),
+            json!({"@type": "updateChatOnlineMemberCount", "chat_id": -100, "online_member_count": 4}),
+            json!({"@type": "updateChatAction", "chat_id": 3,
+                   "sender_id": {"@type": "messageSenderUser", "user_id": 3},
+                   "action": {"@type": "chatActionTyping"}}),
+            json!({"@type": "updateFile", "file": {"@type": "file", "id": 40, "size": 10}}),
+            json!({"@type": "updateCall", "call": {"@type": "call", "id": 14, "user_id": 3,
+                   "state": {"@type": "callStateReady"}}}),
+            json!({"@type": "updateGroupCall", "group_call": {"@type": "groupCall", "id": 15}}),
+            json!({"@type": "updateGroupCallParticipant", "group_call_id": 15,
+                   "participant": {"@type": "groupCallParticipant",
+                       "participant_id": {"@type": "messageSenderUser", "user_id": 3}, "order": "1"}}),
+            json!({"@type": "updateChatVideoChat", "chat_id": -100,
+                   "video_chat": {"@type": "videoChat", "group_call_id": 15, "has_participants": true}}),
+            json!({"@type": "updateNewCallSignalingData", "call_id": 14, "data": "AQ=="}),
+            json!({"@type": "updateNewMessage", "message": text_message(3, 60)}),
+            json!({"@type": "updateMessageIsPinned", "chat_id": 3, "message_id": 60, "is_pinned": true}),
+            json!({"@type": "updateMessageInteractionInfo", "chat_id": 3, "message_id": 60,
+                   "interaction_info": {"@type": "messageInteractionInfo", "view_count": 5}}),
+            json!({"@type": "updateMessageSendSucceeded", "message": text_message(3, 70),
+                   "old_message_id": 61}),
+            json!({"@type": "updateMessageSendFailed", "message": failed,
+                   "old_message_id": 61, "error": {"@type": "error", "code": 400, "message": "NO"}}),
+            json!({"@type": "updateMessageContent", "chat_id": 3, "message_id": 60,
+                   "new_content": {"@type": "messageText",
+                       "text": {"@type": "formattedText", "text": "edited", "entities": []}}}),
+            json!({"@type": "updateMessageContentOpened", "chat_id": 3, "message_id": 60}),
+        ];
+        use crate::events::{ChatListChangeKind, HistoryChange as Change};
+        use crate::types::{ChatListKey, NotificationKey};
+        use SemanticEvent::*;
+        let row = |chat_id| ChatListChanged {
+            list: ChatListKey::Main,
+            chat_id,
+            kind: ChatListChangeKind::Updated,
+        };
+        let chat = |chat_id| ChatUpdated { chat_id };
+        let history = |change| HistoryChanged { chat_id: 3, change };
+        let expected: [Vec<SemanticEvent>; 40] = [
+            vec![NotificationChanged {
+                key: NotificationKey {
+                    group_id: 16,
+                    id: 1,
+                },
+                removed: false,
+            }],
+            vec![ChatFoldersChanged],
+            vec![chat(3)],
+            vec![ChatListChanged {
+                list: ChatListKey::Main,
+                chat_id: 3,
+                kind: ChatListChangeKind::Moved,
+            }],
+            vec![row(3)],
+            vec![row(3), chat(3)],
+            vec![row(3)],
+            vec![history(Change::OutboxReadStateChanged {
+                previous: 0,
+                current: 50,
+            })],
+            vec![row(3)],
+            vec![row(3)],
+            vec![row(3)],
+            vec![row(3)],
+            vec![row(3)],
+            // The group scope's chats are in no list here: nothing to redraw.
+            vec![],
+            vec![row(3)],
+            vec![chat(-100)],
+            vec![chat(3)],
+            vec![row(3), chat(3)],
+            vec![TopicUpdated {
+                chat_id: -100,
+                topic_id: 7,
+            }],
+            vec![chat(-100)],
+            vec![chat(3)],
+            vec![row(3), chat(3)],
+            vec![chat(-100)],
+            vec![chat(-12)],
+            vec![row(3), chat(3), UserUpdated { user_id: 3 }],
+            vec![chat(-100)],
+            vec![chat(3)],
+            vec![FileUpdated { file_id: 40 }],
+            vec![CallUpdated { call_id: 14 }],
+            vec![GroupCallUpdated { group_call_id: 15 }],
+            vec![GroupCallParticipantsChanged { group_call_id: 15 }],
+            vec![chat(-100)],
+            vec![CallSignalingData {
+                call_id: 14,
+                sequence: 1,
+            }],
+            vec![history(Change::NewMessage(60))],
+            vec![history(Change::Edited(60))],
+            vec![history(Change::Edited(60))],
+            vec![history(Change::SendSucceeded {
+                old_id: 61,
+                new_id: 70,
+            })],
+            // The message's own failure, not the update's summary, is told.
+            vec![history(Change::SendFailed {
+                old_id: 61,
+                new_id: 62,
+                error: "FLOOD".into(),
+                can_retry: false,
+            })],
+            vec![history(Change::Edited(60))],
+            vec![history(Change::Edited(60))],
+        ];
+        for (update, expected) in updates.into_iter().zip(expected) {
+            let kind = update["@type"].as_str().unwrap_or("").to_owned();
+            assert_eq!(harness.apply(update), expected, "{kind}");
+        }
+        // Two kinds publish nothing and are read where they are kept.
+        harness.apply(json!({"@type": "updateConnectionState",
+                             "state": {"@type": "connectionStateReady"}}));
+        assert_eq!(
+            *harness.reducer.connection_tx.borrow(),
+            ConnectionState::Ready
+        );
+        harness.apply(json!({"@type": "updateOption", "name": "my_id",
+                             "value": {"@type": "optionValueInteger", "value": "777"}}));
+        let store = harness.store();
+        assert_eq!(store.my_id(), 777);
+        assert!(store.scope_is_muted(crate::account::NotificationScope::Group));
+        assert_eq!(store.file(40).map(|file| file.size), Some(10));
+        assert!(store.call(14).is_some() && store.group_call(15).is_some());
+        assert_eq!(store.group_call_participants(15).len(), 1);
+        assert_eq!(store.chat_id_for_group_call(15), Some(-100));
+        let ann = store.chat(3).expect("the chat");
+        assert_eq!(ann.last_read_inbox_message_id, 50);
+        assert_eq!(ann.unread_count, 2);
+        assert!(ann.is_marked_as_unread && ann.is_blocked());
+        assert_eq!(ann.message_auto_delete_time, 86400);
+        assert!(!store.send_rights(-100).text);
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(3, 60)
+            .is_some());
+    }
+
     fn bootstrap(auth_rx: watch::Receiver<AuthState>) -> BootstrapConfig {
         BootstrapConfig {
             api_id: 1,
