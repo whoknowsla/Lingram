@@ -1174,6 +1174,40 @@ mod tests {
         );
     }
 
+    /// An id the registry does not know is not removed, even with accounts
+    /// to spare: nothing is retired and the registry stays as it was.
+    #[test]
+    fn an_unknown_account_is_not_removed() {
+        let dir = temp_dir("remove-unknown");
+        std::fs::create_dir_all(dir.join("0")).expect("account dir");
+        std::fs::create_dir_all(dir.join("1")).expect("account dir");
+        let mut registry = Registry::load(&dir);
+        assert_eq!(registry.remove(7).expect("nothing to do"), None);
+        assert_eq!(registry.len(), 2);
+        assert!(registry.directory_for(0).is_dir() && registry.directory_for(1).is_dir());
+    }
+
+    /// A database directory that cannot even be looked at is not one that
+    /// is already gone: retiring it reports the failure instead of letting
+    /// the account be dropped with its data still in place.
+    #[test]
+    fn a_directory_that_cannot_be_looked_at_is_not_taken_for_gone() {
+        let dir = temp_dir("retire-unreadable");
+        std::fs::create_dir_all(dir.join("0")).expect("account dir");
+        std::fs::create_dir_all(dir.join("1")).expect("account dir");
+        let registry = Registry::load(&dir);
+        let data = dir.join("data");
+        let blocked = Registry {
+            data_dir: data.clone(),
+            ..registry
+        };
+        std::fs::write(&data, b"").expect("a file where the data directory is");
+        let error = blocked
+            .retire_directory(1)
+            .expect_err("taken for a directory already gone");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
     #[test]
     fn an_add_error_says_what_went_wrong() {
         use std::error::Error as _;
