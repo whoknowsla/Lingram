@@ -14,6 +14,7 @@ const CREATING: &[&str] = &[
     "fs::create_dir_all(",
     "fs::copy(",
     "File::create(",
+    "File::create_new(",
     "File::options(",
     "OpenOptions::new(",
     "DirBuilder::new(",
