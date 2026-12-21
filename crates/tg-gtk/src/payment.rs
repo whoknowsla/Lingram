@@ -1402,6 +1402,34 @@ async fn verify(ctx: &Rc<Ctx>, url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Each thing an order still lacks is named by its own sentence: two
+    /// lines swapped would send the reader to fill in the wrong field.
+    #[test]
+    fn each_missing_order_field_is_named_by_its_own_sentence() {
+        let table = [
+            (OrderProblem::Name, "payment-order-need-name"),
+            (OrderProblem::PhoneNumber, "payment-order-need-phone"),
+            (OrderProblem::EmailAddress, "payment-order-need-email"),
+            (OrderProblem::Country, "payment-order-need-country"),
+            (OrderProblem::City, "payment-order-need-city"),
+            (OrderProblem::Street, "payment-order-need-street"),
+            (OrderProblem::PostalCode, "payment-order-need-postal"),
+        ];
+        for (problem, key) in table {
+            assert_eq!(
+                order_problem_text(problem),
+                tg_i18n::message(key, None),
+                "{problem:?}"
+            );
+        }
+        let sentences: std::collections::HashSet<String> = table
+            .iter()
+            .map(|(problem, _)| order_problem_text(*problem))
+            .collect();
+        assert_eq!(sentences.len(), table.len(), "{sentences:?}");
+        assert_eq!(order_problem_text(OrderProblem::Name), "Enter your name");
+    }
+
     /// The review is three sentences, and a seller or provider without a
     /// name is not spliced into the sentence written for a name.
     #[test]
