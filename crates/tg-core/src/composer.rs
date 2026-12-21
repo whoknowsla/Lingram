@@ -2509,6 +2509,48 @@ mod tests {
         assert!(parts.iter().all(|p| p.text.encode_utf16().count() <= 4));
     }
 
+    /// A long message breaks after the last space or newline in the second
+    /// half of a part, never earlier, and a last part that fits is sent
+    /// whole.
+    #[test]
+    fn a_long_message_breaks_at_a_space_or_newline_late_in_the_part() {
+        let texts = |text: &str, limit: usize| -> Vec<String> {
+            split_formatted_text(&FormattedText::plain(text), limit)
+                .into_iter()
+                .map(|part| part.text)
+                .collect()
+        };
+        assert_eq!(texts("aaaa bbbb b", 6), ["aaaa ", "bbbb b"]);
+        assert_eq!(texts("aaaa\nbbbb\nb", 6), ["aaaa\n", "bbbb\nb"]);
+        // A space at exactly half the limit is too early to break at.
+        assert_eq!(texts("aaa bbbbbb", 6), ["aaa bb", "bbbb"]);
+    }
+
+    /// The pieces of one character stay together however the limit falls:
+    /// a carriage return and its line feed, a skin-toned emoji, a Hangul
+    /// syllable written as its letters.
+    #[test]
+    fn a_split_keeps_a_line_break_an_emoji_and_a_syllable_whole() {
+        let texts = |text: &str, limit: usize| -> Vec<String> {
+            split_formatted_text(&FormattedText::plain(text), limit)
+                .into_iter()
+                .map(|part| part.text)
+                .collect()
+        };
+        assert_eq!(texts("ab\r\ncd", 3), ["ab", "\r\nc", "d"]);
+        assert_eq!(
+            texts("ab\u{1F44D}\u{1F3FD}", 5),
+            ["ab", "\u{1F44D}\u{1F3FD}"]
+        );
+        assert_eq!(
+            texts("a\u{1100}\u{1161}\u{11A8}", 3),
+            ["a", "\u{1100}\u{1161}\u{11A8}"]
+        );
+        // After a line break any character may start the next part, even a
+        // combining mark.
+        assert_eq!(texts("ab\n\u{301}cd", 3), ["ab\n", "\u{301}cd"]);
+    }
+
     /// A limit too small for one pair used to retreat to where it started
     /// and spin there forever; so did a limit of zero.
     #[test]
