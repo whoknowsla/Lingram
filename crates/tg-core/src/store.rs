@@ -1661,6 +1661,7 @@ mod tests {
                 .join();
             assert!(panicked.is_err());
         });
+        assert!(store.chats.is_poisoned(), "the panic poisoned the lock");
         assert_eq!(store.chat(3).map(|chat| chat.id), Some(3));
         assert!(writer.with_chat_mut(3, |chat| chat.title = "Bob".into()));
     }
