@@ -1025,6 +1025,35 @@ mod tests {
         assert!(session_directories(&dir).is_empty());
     }
 
+    /// A retired database left behind is deleted at the next start; a file
+    /// of the same name, an account's database and a set-aside one are not.
+    #[test]
+    fn the_sweep_deletes_only_retired_databases() {
+        let dir = temp_dir("sweep");
+        let registry = Registry::load(&dir);
+        std::fs::create_dir_all(dir.join("removed-1").join("db")).expect("retired dir");
+        std::fs::write(dir.join("removed-note"), b"x").expect("a file");
+        std::fs::create_dir_all(registry.directory_for(0)).expect("account dir");
+        std::fs::create_dir_all(dir.join("0.set-aside")).expect("set-aside dir");
+        registry.sweep_retired();
+        assert!(!dir.join("removed-1").exists());
+        assert!(dir.join("removed-note").exists());
+        assert!(registry.directory_for(0).exists());
+        assert!(dir.join("0.set-aside").exists());
+    }
+
+    /// A rename that fails for any reason but a name taken in the meantime
+    /// says why, rather than trying every other name.
+    #[test]
+    fn a_rename_that_fails_for_another_reason_says_why() {
+        let dir = temp_dir("rename-error");
+        let registry = Registry::load(&dir);
+        let refused = registry
+            .rename_to_free_name(&dir.join("missing"), ["free".to_owned()].into_iter())
+            .expect_err("nothing to rename");
+        assert_eq!(refused.kind(), std::io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn set_aside_names_count_up_from_the_first_free_one() {
         assert_eq!(
