@@ -889,7 +889,7 @@ mod tests {
         const MARKER: &str = "s3cr3t-payload-marker";
         let carrying = || json!({"@type": "checkAuthenticationPassword", "password": MARKER});
         let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Recorded(Arc::clone(&lines)), || {
+        let drive = || {
             let refusing = TdHandle::refusing();
             let executor = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -923,6 +923,18 @@ mod tests {
                 &runtime.inner,
                 json!({"@type": "updateNewMessage", "@client_id": 99, "message": {"text": MARKER}}),
             );
+        };
+        tracing::subscriber::with_default(Recorded(Arc::clone(&lines)), || {
+            // Whether a log line reaches a subscriber is decided once per
+            // line of code, for every thread: another test that first logs
+            // the same line while this subscriber is being installed leaves
+            // it skipped here. So every line is reached once, the decision
+            // is taken again with this subscriber in place, and only the
+            // second pass is read.
+            drive();
+            tracing::callsite::rebuild_interest_cache();
+            lines.lock().unwrap().clear();
+            drive();
         });
         let lines = lines.lock().unwrap();
         // Each path logged something, and named the request or object.
