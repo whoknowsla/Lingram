@@ -24,15 +24,22 @@ data centre, and what no automated test can prove.
   - `crates/tg-core/tests/shutdown.rs` and
     `crates/tg-core/tests/shutdown_before_start.rs`: process-wide teardown,
     including a runtime nothing had started.
+  - `crates/tg-core/tests/files_are_created_private.rs`: no production
+    source creates a file or a directory except through
+    `tg_core::private_files`.
   - `crates/tg-i18n/tests/catalogs.rs` and `crates/tg-i18n/tests/wording.rs`:
     the catalog checks described in
     [localization](localization.md#what-the-tests-enforce).
+  - `crates/tg-i18n/tests/language_choice.rs`: the chosen language is the
+    one every thread reads, and one the build does not ship is refused.
 
 Each shutdown test, and `clients.rs`, which shuts the runtime down at its
 end, is the only test in its binary, and must stay so: the TDLib runtime and
 the tg-core runtime are process-wide and never start again after shutdown,
 and Cargo runs the tests of one binary in parallel, so a second test there
-would fail at random. The td-client integration tests share their deadline
+would fail at random. `language_choice.rs` is alone in its binary for the
+same reason: the language is process-wide, and changing it beside other
+tests would change their wording under them. The td-client integration tests share their deadline
 helper through `crates/td-client/tests/common/mod.rs`.
 
 Shared test helpers live in one place per crate rather than being copied
@@ -46,7 +53,10 @@ into each test module:
   `types::test_chat` and `types::test_message`, which set every field a
   test does not name to its default; and `test_support::block_on`, which
   runs a future to completion or gives up at a deadline. Inside
-  `tg-core`, `StoreWriter::for_test` gives a store and its writer.
+  `tg-core`, `StoreWriter::for_test` gives a store and its writer, and
+  `Session::refusing` a session whose every request fails at once
+  (`td_client::TdHandle::refusing`, from td-client's `test-support`
+  feature), for the paths that must say a request failed.
 - `crates/tg-gtk/src/test_support.rs`: `pump_until`, which runs a main
   context until a condition holds or a deadline passes, and
   `with_private_context`, which runs a test on a main context of its own,
