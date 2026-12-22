@@ -30,8 +30,17 @@ The tracked files and directories at the root of the repository are:
 - `build-support/`: build-script code shared by several crates.
 - `crates/`: the five workspace crates.
 - `docs/`: this documentation and the user guide, as two mdBook projects.
-- `scripts/`: the NTgCalls installer, the accessibility check and the
-  documentation check.
+- `scripts/`: the NTgCalls installer, the accessibility check, the
+  documentation check, the version tool, and the release's scripts: one
+  command to release, and the archive, packages and Flatpak builds and their
+  tests.
+- `packaging/`: the desktop entry, the application icon and the AppStream
+  metadata (`dev.lingram.Lingram.*`), the install script (`install.sh`),
+  the deb and rpm templates (`deb/`, `rpm/`), and the Flatpak manifest,
+  signing key and repository page in `packaging/flatpak/`.
+- `CHANGELOG.md`: every user-visible change, newest first, under
+  `## Unreleased` until a release gives it a dated section (see
+  [versioning](ci-and-releases.md#versioning)).
 - `LICENSE`: the GNU General Public License, version 3. The workspace
   licence is `GPL-3.0-or-later`.
 - `README.md`: the project overview, with links into the documentation.
@@ -185,6 +194,8 @@ Text, safety and platform:
   and sanitizing file names.
 - `launch.rs`: which files and URIs may be handed to the desktop, and which
   need a confirmation first.
+- `document_portal.rs`: recognising a document-portal path and turning the
+  portal's answer into the real path to read out.
 - `image.rs`: reading a picture's declared size before anything decodes it.
 - `appearance.rs`: which of Telegram's seven colours a chat or sender uses.
 - `localtime.rs`: calendar arithmetic in the process time zone; the only
@@ -282,6 +293,8 @@ Shared widget and accessibility infrastructure:
 - `keymap.rs`: turning a key press into a shortcut chord.
 - `timers.rs`: restartable debounce timers.
 - `notifications.rs`: desktop notifications rendered from the store.
+- `document_portal.rs`: asks the document portal for a saved file's real
+  path inside the Flatpak.
 - `style.rs` and `style.css`: the visual design, which is paint only.
 - `atspi_fixture.rs`: the deterministic accessibility fixture.
 - `process_globals.rs`: test-only serialisation of process-global resources
@@ -290,12 +303,39 @@ Shared widget and accessibility infrastructure:
 ## scripts
 
 - `scripts/setup-ntgcalls.sh`: downloads, verifies and installs the pinned
-  NTgCalls build (see
+  NTgCalls build for x86_64 or aarch64 (see
   [installing NTgCalls](getting-started.md#installing-ntgcalls-for-calls)).
 - `scripts/check-atspi.sh`: builds `lingram`, then runs the accessibility
-  check under Xvfb and a private D-Bus session, in English and in Turkish.
+  check under Xvfb and a private D-Bus session, in English and in Turkish;
+  with `--flatpak APP_ID` it checks an installed Flatpak instead.
+- `scripts/release.sh`: cuts a release with one command, or starts a dry
+  run (see [cutting a release](ci-and-releases.md#cutting-a-release)).
+- `scripts/release-latest.py`: whether a version becomes the latest release.
+- `scripts/test_release_tools.py`: tests of the two Python release tools: the
+  version order, `version.py check`, `bump` and `date`, and which release is
+  the latest.
+- `scripts/assemble-release.sh`: the release archive, from the binary, TDLib
+  and NTgCalls (see [the archive](ci-and-releases.md#the-archive)).
+- `scripts/build-packages.sh`: the deb and the rpm, from the archive.
+- `scripts/test-packages.sh`: installs and starts the archive, the packages
+  and the install script in distribution containers.
+- `scripts/build-flatpak.sh`: builds the Flatpak repository and bundle from
+  a release archive (see [the Flatpak](ci-and-releases.md#the-flatpak)).
+- `scripts/sign-flatpak.sh`: signs the Flatpak repository and bundles and
+  writes the GitHub Pages site.
+- `scripts/test-flatpak-site.sh`: checks the signed repository as a user's
+  Flatpak meets it.
+- `scripts/test-flatpak-update.sh`: checks that an installed Flatpak
+  updates from one release's repository to the next.
+- `scripts/setup-release-repo.sh`: once per repository: the signing key,
+  its secret, and GitHub Pages.
 - `scripts/check_atspi.py`: the check itself: it launches the fixture and
   asserts its AT-SPI tree (see [testing](testing.md#the-deterministic-at-spi-fixture)).
+- `scripts/check-docs.py`: the documentation's structure and links.
+- `scripts/version.py`: `check` holds `Cargo.toml`, `Cargo.lock` and
+  `CHANGELOG.md` to one version; `bump` raises it for a release, and `date`
+  moves a raised version to the day it is tagged (see
+  [versioning](ci-and-releases.md#versioning)).
 
 ## build-support
 

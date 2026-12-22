@@ -1,0 +1,20 @@
+Package: lingram
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: whoknowsla <whoknowsla@users.noreply.github.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: @SHLIBS@, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good
+Recommends: libwebkitgtk-6.0-4, libmpv2, gstreamer1.0-libav
+Suggests: ffmpeg
+Section: net
+Priority: optional
+Homepage: https://github.com/whoknowsla/Lingram
+Description: Telegram client for the keyboard and the Orca screen reader
+ Lingram is a Telegram client built to be used entirely with a keyboard and
+ the Orca screen reader. Every control can be reached with the keyboard,
+ every control has a name Orca reads, and every change you need to know
+ about is spoken.
+ .
+ It offers messages, groups, channels and forum topics, voice and video
+ calls with the verification emoji read out, up to ten accounts signed in
+ at once, and shortcuts that can all be changed, in English and Turkish.

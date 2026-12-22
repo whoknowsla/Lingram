@@ -333,18 +333,8 @@ mod tests {
 
     fn person() -> User {
         User {
-            id: 42,
-            first_name: "Ada".into(),
-            last_name: "Byron".into(),
             phone_number: "447700900123".into(),
-            usernames: Vec::new(),
-            kind: UserKind::Regular,
-            is_online: false,
-            presence: UserPresence::Unknown,
-            is_premium: false,
-            is_contact: false,
-            is_mutual_contact: false,
-            reads_all_group_messages: false,
+            ..crate::types::test_user(42, "Ada", "Byron")
         }
     }
 

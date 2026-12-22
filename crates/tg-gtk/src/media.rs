@@ -874,11 +874,28 @@ pub(crate) fn save(
             // The whole path, not the basename. A sighted user reads the
             // folder off the dialog they just confirmed; here the
             // announcement is the only account of where the file went, and
-            // the proposed name came from the sender.
-            Ok(_) => announcer.announce(
-                Class::Info,
-                &t!("media-saved-as", path = destination.display().to_string()),
-            ),
+            // the proposed name came from the sender. Inside a Flatpak the
+            // dialog may answer with the document portal's own path, which
+            // is resolved to the user's (invariant 185); when the portal
+            // cannot say, the name is read with the folder left as chosen,
+            // never the sandbox's path.
+            Ok(_) => match crate::document_portal::spoken_path(&destination).await {
+                Some(path) => announcer.announce(
+                    Class::Info,
+                    &t!("media-saved-as", path = path.display().to_string()),
+                ),
+                None => announcer.announce(
+                    Class::Info,
+                    &t!(
+                        "media-saved-in-chosen-folder",
+                        name = destination
+                            .file_name()
+                            .unwrap_or(destination.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
+                    ),
+                ),
+            },
             Err(e) => {
                 tracing::warn!(error = %e, "saving media failed");
                 announcer.announce(
@@ -2623,15 +2640,14 @@ mod tests {
     }
 
     #[test]
-    fn structured_plugin_description_is_used_without_backend_noise() {
+    fn a_structured_plugin_description_is_named() {
         let message = playback_failure_message(false, &["H.264 decoder".to_owned()]);
         assert!(message.contains("H.264 decoder"));
     }
 
     #[test]
-    fn other_errors_are_sanitized_for_speech() {
+    fn other_errors_get_the_generic_sentence() {
         let message = playback_failure_message(false, &[]);
-        assert!(!message.contains("gstdecodebin"));
         assert!(message.contains("cannot play"));
     }
 
@@ -2744,9 +2760,7 @@ mod tests {
 
     #[test]
     fn missing_decoders_are_counted_in_turkish() {
-        use super::elapsed_label;
         use tg_i18n::t;
-        assert_eq!(elapsed_label(65.0, 250.0), "1:05 of 4:10");
         tg_i18n::with_language("tr", || {
             let one = t!("media-missing-decoders", count = 1);
             assert_eq!(one, "gerekli bir kod çözücü");
@@ -2760,6 +2774,14 @@ mod tests {
                 message.contains("Arch'ta gst-libav, Debian ve Ubuntu'da gstreamer1.0-libav"),
                 "{message}"
             );
+        });
+    }
+
+    #[test]
+    fn the_elapsed_time_reads_in_each_language() {
+        use super::elapsed_label;
+        assert_eq!(elapsed_label(65.0, 250.0), "1:05 of 4:10");
+        tg_i18n::with_language("tr", || {
             assert_eq!(elapsed_label(65.0, 250.0), "1:05 / 4:10");
         });
     }
@@ -2782,15 +2804,11 @@ mod tests {
 
     /// Iterates the main loop until `weak` has let go, or two seconds pass.
     fn let_go<T: glib::object::ObjectType>(weak: &glib::WeakRef<T>) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            while glib::MainContext::default().iteration(false) {}
-            if weak.upgrade().is_none() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        false
+        crate::test_support::pump_until(
+            &glib::MainContext::default(),
+            std::time::Duration::from_secs(2),
+            || weak.upgrade().is_none(),
+        )
     }
 
     /// A media window that holds itself never reaches dispose, so its

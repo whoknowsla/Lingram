@@ -1,8 +1,9 @@
 name: Checks
 
-# The gates the release runs — format, clippy and the whole test suite — run
-# on every push to main and on every pull request too, so a commit that
-# breaks one is caught when it lands, not weeks later when a tag is pushed.
+# The gates the release runs — the version check, format, clippy and the
+# whole test suite — run on every push to main and on every pull request too,
+# so a commit that breaks one is caught when it lands, not weeks later when a
+# tag is pushed.
 #
 # Every action is pinned to a full commit SHA with its version in a trailing
 # comment; Dependabot (.github/dependabot.yml) keeps the pins current.
@@ -37,6 +38,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # Cargo.toml, Cargo.lock and CHANGELOG.md agree on the version, and the
+      # changelog is well formed, so a release tag finds what it needs. First
+      # because it takes a second and needs nothing installed.
+      - name: Version and changelog
+        run: python3 -I scripts/version.py check
+
       # A mirror that stops answering makes apt retry every package for as
       # long as the job allows; the step limit and apt's own timeouts turn
       # that into a quick, readable failure.
@@ -54,7 +61,8 @@ jobs:
             libgtk-4-dev libadwaita-1-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gperf cmake ninja-build zlib1g-dev libssl-dev
+            gperf cmake ninja-build zlib1g-dev libssl-dev \
+            desktop-file-utils appstream
 
       # The same key as the accessibility workflow, which is the only one
       # that saves it. This job only restores: on a miss it builds TDLib for
@@ -87,6 +95,14 @@ jobs:
             --component rustfmt,clippy --no-self-update
           rustup default stable
 
+      # What software centres and the Flatpak read: an entry the desktop
+      # rejects, or metadata a software centre cannot show, fails here
+      # rather than in the release.
+      - name: Desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate packaging/dev.lingram.Lingram.desktop
+          appstreamcli validate --no-net packaging/dev.lingram.Lingram.metainfo.xml
+
       - name: Format check
         run: cargo fmt --all --check
 
@@ -95,3 +111,24 @@ jobs:
 
       - name: Tests
         run: cargo test --locked --workspace
+
+  # The release and install scripts: ShellCheck over every shell script, and
+  # the Python release tools' tests. Neither needs the workspace built.
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # One ShellCheck version everywhere, pinned by digest: a newer one
+      # adds checks, and a gate that changes under a commit is no gate.
+      - name: ShellCheck
+        run: |
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt \
+            koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f \
+            scripts/*.sh packaging/install.sh
+
+      - name: Release tools
+        run: python3 -I -m unittest discover -s scripts -p 'test_*.py'

@@ -731,25 +731,14 @@ mod tests {
     fn a_partial_search_says_so_and_a_complete_one_stays_quiet() {
         assert_eq!(partial_search_announcement("Ada", 0, false), None);
         assert_eq!(partial_search_announcement("Ada", 3, false), None);
-        assert_eq!(
-            partial_search_announcement("Ada", 0, true),
-            Some((
-                Class::Urgent,
-                "The search for Ada could not be completed".to_owned()
-            ))
-        );
-        assert_eq!(
-            partial_search_announcement("Ada", 3, true),
-            Some((
-                Class::Info,
-                "3 results; part of the search could not be completed".to_owned()
-            ))
-        );
-        tg_i18n::with_language("tr", || {
+        // The sidebar search's words for the same outcome; its own tests
+        // check what those say, in each language.
+        for count in [0, 3] {
             assert_eq!(
-                partial_search_announcement("Ada", 0, true).map(|(_, said)| said),
-                Some("Ada araması tamamlanamadı".to_owned())
+                partial_search_announcement("Ada", count, true),
+                Some(crate::search::results_announcement("Ada", count, true)),
+                "{count} results"
             );
-        });
+        }
     }
 }

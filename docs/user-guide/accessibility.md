@@ -118,8 +118,9 @@ disappeared.
 
 - **At start-up**: the first chat, as described above.
 - **Opening a chat**: the first unread message; if there is none, the newest
-  message. In an empty chat focus goes to the message box, or to **Join**
-  or **Unblock** if one stands in its place.
+  message. In an empty chat focus goes to the message box, or to what stands
+  in its place: **Join**, **Unblock**, or the read-only field that says why
+  you cannot write there.
 - **Closing a conversation** with `Escape`: back to the chat's row in the
   chat list.
 - **When the message you are on is deleted**: the message that takes its
@@ -179,8 +180,9 @@ When something is not possible in a chat, Lingram leaves its control out
 rather than showing it greyed out, so you do not have to step past dead
 controls. For example, there is no **Attach** button where nothing can be
 attached, no call buttons in chats that cannot be called, and no message box
-in a channel where you cannot post. In that case a line says why, for
-example "Only admins can post in this channel".
+in a channel where you cannot post. There, a read-only field takes the
+message box's place and says why, for example "Only admins can post in this
+channel", so you find it where you would go to write.
 
 A few controls are unavailable for a moment instead: Settings controls until
 their value has been read from Telegram, and a dialog's main button until

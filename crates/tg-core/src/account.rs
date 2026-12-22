@@ -1446,6 +1446,37 @@ impl BlockedSender {
 mod tests {
     use super::*;
 
+    /// A proxy is logged with `{:?}` the moment anything holding it derives
+    /// `Debug`; its password and secret must not come with it.
+    #[test]
+    fn a_proxy_never_prints_its_password_or_secret() {
+        let secret = "s3cr3t-sentinel";
+        for kind in [
+            ProxyKind::Socks5 {
+                username: "ann".into(),
+                password: secret.into(),
+            },
+            ProxyKind::Http {
+                username: "ann".into(),
+                password: secret.into(),
+                http_only: true,
+            },
+            ProxyKind::Mtproto {
+                secret: secret.into(),
+            },
+        ] {
+            let printed = format!("{kind:?}");
+            assert!(!printed.contains(secret), "{printed}");
+            assert!(printed.contains("<redacted>"), "{printed}");
+        }
+        // A type this version does not know may carry a secret in any
+        // field: only its type is printed.
+        let other = ProxyKind::Other(serde_json::json!({
+            "@type": "proxyTypeFuture", "token": secret, "password": secret,
+        }));
+        assert_eq!(format!("{other:?}"), r#"Other("proxyTypeFuture")"#);
+    }
+
     /// The rows that let the user spot a device that is not theirs, and the
     /// names other people chose, are read like every other name.
     #[test]

@@ -85,12 +85,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/check-atspi.sh            # for interface changes
 python3 scripts/check-docs.py     # for documentation changes
+python3 scripts/version.py check  # for CHANGELOG.md or version changes
 ```
 
-On a pull request, CI runs the AT-SPI check, `cargo audit` when the
-dependency files change, and the documentation check when `docs/` changes.
-Formatting, clippy and the full test suite run in CI only as gates of the
-release workflow, so run them yourself before opening a pull request. CI's
+On a pull request, CI runs the version check, formatting, clippy and the
+full test suite (the checks workflow), the AT-SPI check, `cargo audit` when
+the dependency files change, and the documentation check when `docs/`
+changes. Run them yourself before opening a pull request all the same. CI's
 Rust is the newest stable release, which can report lints a slightly older
 local toolchain does not. [CI and releases](ci-and-releases.md) describes
 each workflow.
@@ -138,8 +139,9 @@ Review pays particular attention to:
 Documentation changes go in the same pull request as the code they
 describe.
 
-- A change users can notice updates the [User Guide](../user-guide/introduction.md).
-  A changed or added key updates
+- A change users can notice updates the [User Guide](../user-guide/introduction.md),
+  and adds a line under `## Unreleased` in `CHANGELOG.md` (see
+  [the changelog](ci-and-releases.md#the-changelog)). A changed or added key updates
   [Keyboard shortcuts](../user-guide/keyboard-shortcuts.md). A feature that
   is not finished is described in
   [Limitations](../user-guide/limitations.md), never as working.

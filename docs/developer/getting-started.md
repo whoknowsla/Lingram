@@ -148,12 +148,14 @@ report that the engine is missing.
 
 `scripts/setup-ntgcalls.sh` installs a pinned build:
 
-- It accepts only Linux on x86_64 (it checks `uname`), because the archive
-  holds one x86_64 build. On anything else it stops and tells you to build
-  NTgCalls yourself and install `libntgcalls.so` in `/usr/local/lib` or point
-  `LINGRAM_NTGCALLS_LIB` at it.
+- It installs the build for this machine's processor (`uname -m`), x86_64
+  or aarch64, or the one `--arch` names; `--dest DIR` installs somewhere
+  else, which the release workflow uses for the archive. On any other
+  processor it stops and tells you to build NTgCalls yourself and install
+  `libntgcalls.so` in `/usr/local/lib` or point `LINGRAM_NTGCALLS_LIB` at it.
 - It needs `curl`, `sha256sum`, `unzip` and `install`.
-- It downloads NTgCalls 3.0.6 (`ntgcalls.linux-x86_64-shared_libs.zip`) from
+- It downloads NTgCalls 3.0.6 (`ntgcalls.linux-x86_64-shared_libs.zip` or
+  `ntgcalls.linux-arm64-shared_libs.zip`) from
   the project's GitHub releases over HTTPS only, retries transient failures,
   and verifies the archive's SHA-256 against the value in the script. The
   binding in `crates/tg-gtk/src/call_native.rs` is written against this

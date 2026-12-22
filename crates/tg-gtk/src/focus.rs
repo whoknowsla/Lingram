@@ -33,33 +33,21 @@ pub fn make_single_tab_stop(
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     controller.connect_key_pressed(move |_, key, _, state| {
-        use gtk::gdk::{Key, ModifierType};
-        let foreign = ModifierType::ALT_MASK
-            | ModifierType::SUPER_MASK
-            | ModifierType::HYPER_MASK
-            | ModifierType::META_MASK;
-        if state.intersects(foreign) {
-            return glib::Propagation::Proceed;
-        }
-        let shift = state.contains(ModifierType::SHIFT_MASK);
-        let target = match key {
-            // Shift+Tab arrives as ISO_Left_Tab on X11.
-            Key::ISO_Left_Tab => previous(),
-            Key::Tab | Key::KP_Tab => {
-                if shift {
-                    previous()
-                } else {
-                    next()
-                }
-            }
-            _ => return glib::Propagation::Proceed,
+        let target = match tab_hop(key, state) {
+            Some(Hop::Next) => next(),
+            Some(Hop::Previous) => previous(),
+            None => return glib::Propagation::Proceed,
         };
         match target {
             // Containers (a view switcher, say) are not focusable themselves;
             // fall through to their first focusable child so they can still
-            // be a stop in the cycle.
+            // be a stop in the cycle. Only a neighbour that is on screen:
+            // `grab_focus` succeeds on a hidden widget, and puts the window's
+            // focus where nothing can be heard or reached.
             Some(widget)
-                if widget.grab_focus() || widget.child_focus(gtk::DirectionType::TabForward) =>
+                if widget.is_mapped()
+                    && (widget.grab_focus()
+                        || widget.child_focus(gtk::DirectionType::TabForward)) =>
             {
                 glib::Propagation::Stop
             }
@@ -71,6 +59,34 @@ pub fn make_single_tab_stop(
         }
     });
     widget.as_ref().add_controller(controller);
+}
+
+/// Which way a key leaves a single tab stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hop {
+    Next,
+    Previous,
+}
+
+/// Tab, with or without Control, leaves forward; with Shift, backward. Tab
+/// held with Alt, Super, Hyper or Meta is not a focus move, and no other key
+/// is either.
+fn tab_hop(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> Option<Hop> {
+    use gtk::gdk::{Key, ModifierType};
+    let foreign = ModifierType::ALT_MASK
+        | ModifierType::SUPER_MASK
+        | ModifierType::HYPER_MASK
+        | ModifierType::META_MASK;
+    if state.intersects(foreign) {
+        return None;
+    }
+    match key {
+        // Shift+Tab arrives as ISO_Left_Tab on X11.
+        Key::ISO_Left_Tab => Some(Hop::Previous),
+        Key::Tab | Key::KP_Tab if state.contains(ModifierType::SHIFT_MASK) => Some(Hop::Previous),
+        Key::Tab | Key::KP_Tab => Some(Hop::Next),
+        _ => None,
+    }
 }
 
 /// Moves focus onto a list's selected row, or its first row.
@@ -150,13 +166,18 @@ pub fn ignore_horizontal_arrows(widget: &impl IsA<gtk::Widget>) {
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     controller.connect_key_pressed(move |_, key, _, _| {
-        use gtk::gdk::Key;
-        match key {
-            Key::Left | Key::Right | Key::KP_Left | Key::KP_Right => glib::Propagation::Stop,
-            _ => glib::Propagation::Proceed,
+        if is_horizontal_arrow(key) {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
         }
     });
     widget.as_ref().add_controller(controller);
+}
+
+fn is_horizontal_arrow(key: gtk::gdk::Key) -> bool {
+    use gtk::gdk::Key;
+    matches!(key, Key::Left | Key::Right | Key::KP_Left | Key::KP_Right)
 }
 
 /// Escape closes the window, in the capture phase so it never reaches the
@@ -239,41 +260,27 @@ mod tests {
     /// A row's menu is parented to its list, so it is inside the list's
     /// window: the window's focus is the menu's item, and every
     /// capture-phase handler on that window or that list has to stand aside
-    /// for it (invariant 62).
+    /// for it (invariant 62). The window's own Escape is one: the first
+    /// Escape belongs to the menu, and only with the menu gone does Escape
+    /// close the window.
     #[test]
     #[ignore = "requires a display"]
     fn a_menu_over_a_list_holds_the_focus_of_its_window() {
         crate::process_globals::with_gtk(|| {
-            use crate::menu::{Anchor, MenuItem, MenuLine};
-            let window = gtk::Window::new();
-            let list = gtk::ListBox::new();
-            let row = gtk::ListBoxRow::new();
-            row.set_child(Some(&gtk::Label::new(Some("Grace"))));
-            list.append(&row);
-            window.set_child(Some(&list));
-            window.present();
+            use crate::test_support::{
+                list_window, open_one_item_menu, press, pump_until, wired_keys,
+            };
+            use gtk::gdk::{Key, ModifierType};
+            let (window, list, rows) = list_window(&["Grace"]);
+            let escape = wired_keys(&window, || wire_escape(&window));
+            let context = glib::MainContext::default();
+            let limit = std::time::Duration::from_secs(5);
             focus_list(&list);
             assert!(!focus_is_inside_popover(&window));
 
-            crate::menu::present(
-                &list,
-                Anchor::Widget(row.upcast_ref()),
-                vec![MenuLine::Item(MenuItem {
-                    id: "open-chat".to_owned(),
-                    label: "Open chat".to_owned(),
-                    accelerator: None,
-                })],
-                "Actions for Grace",
-                |_| {},
-                || {},
-            );
-            let context = glib::MainContext::default();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !focus_is_inside_popover(&window) && std::time::Instant::now() < deadline {
-                context.iteration(false);
-            }
+            let popover = open_one_item_menu(&list, &rows[0]);
             assert!(
-                focus_is_inside_popover(&window),
+                pump_until(&context, limit, || focus_is_inside_popover(&window)),
                 "the open menu holds the window's focus"
             );
             let focused = GtkWindowExt::focus(&window).expect("something has focus");
@@ -281,11 +288,152 @@ mod tests {
                 focused.is_ancestor(&list),
                 "and it is inside the list, whose own key handlers see its keys first"
             );
-            // Closed rather than destroyed with the window: tearing a window
-            // down under an open popover makes GTK loop on removing it.
-            if let Some(popover) = focused.ancestor(gtk::Popover::static_type()) {
-                popover.downcast::<gtk::Popover>().unwrap().popdown();
-            }
+            assert!(
+                !press(&escape, Key::Escape, ModifierType::empty()),
+                "the window's Escape stands aside for the menu"
+            );
+            assert!(window.is_visible());
+
+            crate::test_support::close_menu(&popover);
+            assert!(
+                pump_until(&context, limit, || !focus_is_inside_popover(&window)),
+                "a closed menu leaves the window's focus, focused now: {:?}",
+                GtkWindowExt::focus(&window).map(|widget| widget.type_().name())
+            );
+            assert!(press(&escape, Key::Escape, ModifierType::empty()));
+            assert!(
+                !window.is_visible(),
+                "with no menu up, Escape closes the window"
+            );
+            window.destroy();
+        });
+    }
+
+    /// Tab leaves forward, also with Control; Shift turns it back; Alt,
+    /// Super, Hyper and Meta make it something other than a focus move.
+    #[test]
+    fn tab_and_control_tab_hop_and_other_modifiers_leave_it_alone() {
+        use gtk::gdk::{Key, ModifierType};
+        let none = ModifierType::empty();
+        let shift = ModifierType::SHIFT_MASK;
+        let control = ModifierType::CONTROL_MASK;
+        assert_eq!(tab_hop(Key::Tab, none), Some(Hop::Next));
+        assert_eq!(tab_hop(Key::KP_Tab, none), Some(Hop::Next));
+        assert_eq!(tab_hop(Key::Tab, control), Some(Hop::Next));
+        // Caps Lock is a state, not a modifier.
+        assert_eq!(tab_hop(Key::Tab, ModifierType::LOCK_MASK), Some(Hop::Next));
+        assert_eq!(tab_hop(Key::Tab, shift), Some(Hop::Previous));
+        assert_eq!(tab_hop(Key::KP_Tab, shift), Some(Hop::Previous));
+        assert_eq!(tab_hop(Key::ISO_Left_Tab, shift), Some(Hop::Previous));
+        assert_eq!(tab_hop(Key::ISO_Left_Tab, none), Some(Hop::Previous));
+        assert_eq!(
+            tab_hop(Key::ISO_Left_Tab, shift | control),
+            Some(Hop::Previous)
+        );
+        for foreign in [
+            ModifierType::ALT_MASK,
+            ModifierType::SUPER_MASK,
+            ModifierType::HYPER_MASK,
+            ModifierType::META_MASK,
+        ] {
+            assert_eq!(tab_hop(Key::Tab, foreign), None, "{foreign:?}");
+            assert_eq!(
+                tab_hop(Key::ISO_Left_Tab, foreign | shift),
+                None,
+                "{foreign:?}"
+            );
+        }
+        assert_eq!(tab_hop(Key::Down, none), None);
+        assert_eq!(tab_hop(Key::Return, none), None);
+    }
+
+    #[test]
+    fn only_the_left_and_right_arrows_are_swallowed() {
+        use gtk::gdk::Key;
+        for key in [Key::Left, Key::Right, Key::KP_Left, Key::KP_Right] {
+            assert!(is_horizontal_arrow(key), "{key:?}");
+        }
+        for key in [Key::Up, Key::Down, Key::Tab, Key::Return, Key::Home] {
+            assert!(!is_horizontal_arrow(key), "{key:?}");
+        }
+    }
+
+    /// A neighbour that cannot take focus leaves Tab to GTK's own chain,
+    /// rather than swallowing it with focus stuck where it was; one that
+    /// can takes it.
+    #[test]
+    #[ignore = "requires a display"]
+    fn tab_is_left_to_gtk_when_the_neighbour_cannot_take_focus() {
+        crate::process_globals::with_gtk(|| {
+            use crate::test_support::{press, wired_keys};
+            use gtk::gdk::{Key, ModifierType};
+            let window = gtk::Window::new();
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let list = gtk::ListBox::new();
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&gtk::Label::new(Some("Grace"))));
+            list.append(&row);
+            let send = gtk::Button::with_label("Send");
+            column.append(&list);
+            column.append(&send);
+            window.set_child(Some(&column));
+            window.present();
+            // A sibling holds nothing of the list, so it may be held as is.
+            let next = send.clone();
+            let keys = wired_keys(&list, || {
+                make_single_tab_stop(&list, move || Some(next.clone().upcast()), || None);
+            });
+            let none = ModifierType::empty();
+            let focus = || GtkWindowExt::focus(&window);
+            assert!(focus_list(&list));
+
+            send.set_visible(false);
+            assert!(
+                !press(&keys, Key::Tab, none),
+                "a hidden neighbour leaves Tab to GTK"
+            );
+            assert_eq!(focus().as_ref(), Some(row.upcast_ref::<gtk::Widget>()));
+            assert!(
+                !press(&keys, Key::ISO_Left_Tab, none),
+                "so does no neighbour at all"
+            );
+            assert!(!press(&keys, Key::Tab, ModifierType::ALT_MASK));
+
+            send.set_visible(true);
+            assert!(press(&keys, Key::Tab, none));
+            assert_eq!(focus().as_ref(), Some(send.upcast_ref::<gtk::Widget>()));
+            window.destroy();
+        });
+    }
+
+    /// Where focus goes in a list: the selected row rather than the first;
+    /// never a row a filter has hidden, however it was chosen; and with
+    /// every row hidden, nowhere (accessibility rule 17).
+    #[test]
+    #[ignore = "requires a display"]
+    fn focus_goes_to_the_selected_row_and_never_to_a_hidden_one() {
+        crate::process_globals::with_gtk(|| {
+            let (window, list, rows) = crate::test_support::list_window(&["Ann", "Bob", "Cy"]);
+            let focus = || GtkWindowExt::focus(&window);
+            // Presenting the window put focus on its first row; the list
+            // forgets it when focus leaves.
+            GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+            assert_eq!(list.focus_child(), None);
+            list.select_row(Some(&rows[2]));
+            assert!(focus_list(&list));
+            assert_eq!(focus().as_ref(), Some(rows[2].upcast_ref::<gtk::Widget>()));
+
+            // Cy is now both the focus child and the selection, and Ann is
+            // the first row: the filter hides all three choices but Bob.
+            list.set_filter_func(|row| row.index() == 1);
+            assert!(focus_list_row(&list));
+            assert_eq!(focus().as_ref(), Some(rows[1].upcast_ref::<gtk::Widget>()));
+
+            list.set_filter_func(|_| false);
+            let before = focus();
+            assert!(!focus_list_row(&list), "no row is shown");
+            assert_eq!(focus(), before, "and focus is not moved");
+            window.destroy();
         });
     }
 }

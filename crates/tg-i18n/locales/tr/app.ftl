@@ -191,3 +191,11 @@ notifications-call-body = Gelen arama
 notifications-secret-message = Yeni bir gizli mesajınız var
 notifications-new-message = Yeni bir mesajınız var
 notifications-sender-body = { $name }: { $text }
+
+## Komut satırı
+
+cli-usage = Kullanım: { $program } [seçenek]
+cli-about = Lingram, klavye ve Orca ekran okuyucusu için yapılmış bir Telegram istemcisidir. Penceresini açmak için seçeneksiz başlatın.
+cli-option-version = Sürümü yazdırır ve çıkar.
+cli-option-help = Bu yardımı yazdırır ve çıkar.
+cli-guide = Kullanıcı Kılavuzu: { $url }

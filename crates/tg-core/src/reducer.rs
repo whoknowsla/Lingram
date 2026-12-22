@@ -1293,6 +1293,8 @@ mod tests {
     use td_client::TdRuntime;
 
     use super::*;
+    use crate::events::{EventFilter, Subscription};
+    use crate::store::Store;
 
     /// Everything below is answered locally by TDLib; opening an empty
     /// database takes milliseconds. Past this, a request is stuck.
@@ -1354,7 +1356,6 @@ mod tests {
             cache.get(1, 1).is_some(),
             "evicted by the place it held before"
         );
-        assert_eq!(cache.order.len(), cache.by_id.len());
 
         // Now it is the oldest, and the next one in takes its place.
         cache.insert(test_message(
@@ -1366,9 +1367,18 @@ mod tests {
         assert!(cache.get(1, 1).is_none());
         assert!(cache.get(1, 2).is_some());
 
+        // The same for a removal of several at once: one of them cached
+        // again keeps its turn while two newer ones arrive behind it.
         cache.remove_all(1, &[2, 3, 4]);
-        assert_eq!(cache.order.len(), cache.by_id.len());
         assert!(cache.get(1, 3).is_none());
+        cache.insert(test_message(3, 0, 7, false));
+        for id in [5000, 5001] {
+            cache.insert(test_message(id, 0, 7, false));
+        }
+        assert!(
+            cache.get(1, 3).is_some(),
+            "evicted by the place it held before the removal"
+        );
     }
 
     /// A closed client's messages go with its store: the cache holds whole
@@ -1376,9 +1386,7 @@ mod tests {
     /// answering from it while the object lives.
     #[test]
     fn a_closed_client_forgets_its_cached_messages() {
-        let writer = StoreWriter {
-            store: Arc::new(crate::store::Store::default()),
-        };
+        let (_, writer) = StoreWriter::for_test();
         let messages = std::sync::Mutex::new(MessageCache::default());
         messages
             .lock_unpoisoned()
@@ -1392,9 +1400,14 @@ mod tests {
 
         forget_mirrors(&writer, &messages);
 
-        let cache = messages.lock_unpoisoned();
+        let mut cache = messages.lock_unpoisoned();
         assert!(cache.get(1, 1).is_none());
-        assert!(cache.order.is_empty());
+        // Nothing of the old cache is left to take a turn from what the next
+        // session caches: a full cache's worth keeps its first message.
+        for id in 1..=MESSAGE_CACHE_CAP as MessageId {
+            cache.insert(test_message(id, 0, 7, false));
+        }
+        assert!(cache.get(1, 1).is_some(), "evicted by a forgotten message");
         assert!(writer.store.chat(1).is_none());
     }
 
@@ -1453,6 +1466,596 @@ mod tests {
         );
     }
 
+    /// A reducer whose requests never reach TDLib (each is refused at
+    /// once), with a subscriber to every event it publishes.
+    struct Harness {
+        reducer: Reducer,
+        events: Subscription,
+        auth_rx: watch::Receiver<AuthState>,
+    }
+
+    fn harness() -> Harness {
+        let (_, writer) = StoreWriter::for_test();
+        let hub = EventHub::default();
+        let events = hub.subscribe(EventFilter::All);
+        let (auth_tx, auth_rx) = watch::channel(AuthState::WaitPhoneNumber);
+        let reducer = Reducer {
+            writer,
+            hub,
+            auth_tx,
+            connection_tx: watch::channel(ConnectionState::Connecting).0,
+            handle: TdHandle::refusing(),
+            bootstrap: bootstrap(auth_rx.clone()),
+            messages: Arc::default(),
+            logged_out: Arc::default(),
+        };
+        Harness {
+            reducer,
+            events,
+            auth_rx,
+        }
+    }
+
+    impl Harness {
+        /// Applies one update and returns what it published, in order.
+        fn apply(&mut self, update: Value) -> Vec<SemanticEvent> {
+            self.reducer.apply(&update);
+            std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+        }
+
+        fn store(&self) -> &Store {
+            &self.reducer.writer.store
+        }
+    }
+
+    fn secret_chat_row(chat_id: ChatId, secret_chat_id: i32) -> Value {
+        json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "@type": "chat",
+                "id": chat_id,
+                "type": {"@type": "chatTypeSecret", "secret_chat_id": secret_chat_id, "user_id": 7},
+                "title": "Bob",
+                "positions": [{
+                    "@type": "chatPosition",
+                    "list": {"@type": "chatListMain"},
+                    "order": "100",
+                    "is_pinned": false,
+                }],
+            },
+        })
+    }
+
+    fn secret_chat_update(id: i32, state: &str) -> Value {
+        json!({
+            "@type": "updateSecretChat",
+            "secret_chat": {
+                "@type": "secretChat",
+                "id": id,
+                "user_id": 7,
+                "state": {"@type": state},
+                "is_outbound": true,
+                "key_hash": "",
+                "layer": 0,
+            },
+        })
+    }
+
+    /// `updateSecretChat` names a secret chat, which no consumer knows: what
+    /// is published names the chat, after the store holds the new state.
+    #[test]
+    fn a_secret_chat_update_is_published_under_its_chat() {
+        let mut harness = harness();
+        harness.apply(secret_chat_row(-40, 9));
+
+        let events = harness.apply(secret_chat_update(9, "secretChatStateReady"));
+        assert!(
+            events.contains(&SemanticEvent::ChatUpdated { chat_id: -40 }),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SemanticEvent::ChatListChanged {
+                    chat_id: -40,
+                    kind: ChatListChangeKind::Updated,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.chat_id() == Some(-40)),
+            "{events:?}"
+        );
+        assert_eq!(
+            harness.store().secret_chat(9).map(|secret| secret.state),
+            Some(SecretChatState::Ready)
+        );
+
+        // The same state again changes nothing, and says nothing.
+        assert_eq!(
+            harness.apply(secret_chat_update(9, "secretChatStateReady")),
+            []
+        );
+        // A secret chat whose chat is not known yet is kept, and announced
+        // to nobody: there is no chat to name.
+        assert_eq!(
+            harness.apply(secret_chat_update(10, "secretChatStatePending")),
+            []
+        );
+        assert!(harness.store().secret_chat(10).is_some());
+    }
+
+    fn notification(id: i32) -> Value {
+        json!({"@type": "notification", "id": id, "date": 0, "is_silent": false,
+               "type": {"@type": "notificationTypeNewSecretChat"}})
+    }
+
+    /// The notification mirror follows TDLib's groups: added and removed
+    /// ones are published one by one, a notification of a group the reducer
+    /// does not know is dropped, and a full snapshot replaces the mirror and
+    /// says which ones went.
+    #[test]
+    fn notifications_follow_their_groups_and_snapshots() {
+        let mut harness = harness();
+        let key = |id| NotificationKey { group_id: 5, id };
+        let events = harness.apply(json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 5,
+            "type": {"@type": "notificationGroupTypeSecretChat"},
+            "chat_id": -40,
+            "added_notifications": [notification(1), notification(2)],
+            "removed_notification_ids": [],
+        }));
+        assert_eq!(
+            events,
+            [1, 2].map(|id| SemanticEvent::NotificationChanged {
+                key: key(id),
+                removed: false
+            })
+        );
+        assert!(harness.store().notification(key(2)).is_some());
+
+        let events = harness.apply(json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 5,
+            "type": {"@type": "notificationGroupTypeSecretChat"},
+            "chat_id": -40,
+            "added_notifications": [],
+            "removed_notification_ids": [1],
+        }));
+        assert_eq!(
+            events,
+            [SemanticEvent::NotificationChanged {
+                key: key(1),
+                removed: true
+            }]
+        );
+        assert!(harness.store().notification(key(1)).is_none());
+
+        // A notification of a group nobody reported is dropped.
+        let events = harness.apply(json!({
+            "@type": "updateNotification",
+            "notification_group_id": 6,
+            "notification": notification(9),
+        }));
+        assert_eq!(events, []);
+        assert!(harness
+            .store()
+            .notification(NotificationKey { group_id: 6, id: 9 })
+            .is_none());
+
+        // The snapshot holds only notification 3: 2 went, 3 is active.
+        let events = harness.apply(json!({
+            "@type": "updateActiveNotifications",
+            "groups": [{
+                "@type": "notificationGroup",
+                "id": 5,
+                "type": {"@type": "notificationGroupTypeSecretChat"},
+                "chat_id": -40,
+                "total_count": 1,
+                "notifications": [notification(3)],
+            }],
+        }));
+        assert_eq!(
+            events,
+            [SemanticEvent::NotificationsSynchronized {
+                removed: vec![key(2)],
+                active: vec![key(3)],
+            }]
+        );
+        assert!(harness.store().notification(key(2)).is_none());
+        assert!(harness.store().notification(key(3)).is_some());
+        assert!(harness.store().notifications_synchronized());
+    }
+
+    fn auth(state: &str) -> Value {
+        json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": state}})
+    }
+
+    /// A sign-out is the one `Closed` that came after `LoggingOut`. The auth
+    /// watch keeps only its latest value, so the reducer, which sees every
+    /// state, records it for good; and a closed client forgets what it
+    /// mirrored either way.
+    #[test]
+    fn a_log_out_is_remembered_past_the_close_that_follows_it() {
+        let mut harness = harness();
+        harness.apply(secret_chat_row(-40, 9));
+        harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .insert(test_message(1, 0, 7, false));
+
+        harness.apply(auth("authorizationStateLoggingOut"));
+        harness.apply(auth("authorizationStateClosed"));
+        assert!(harness
+            .reducer
+            .logged_out
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*harness.auth_rx.borrow(), AuthState::Closed);
+        assert!(harness.store().chat(-40).is_none());
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(1, 1)
+            .is_none());
+
+        // A close with no log-out before it is the client stopping.
+        let mut harness = self::harness();
+        harness.apply(auth("authorizationStateClosing"));
+        harness.apply(auth("authorizationStateClosed"));
+        assert!(!harness
+            .reducer
+            .logged_out
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*harness.auth_rx.borrow(), AuthState::Closed);
+    }
+
+    /// The reducer's task ends at `Closed`, whatever follows it.
+    #[tokio::test]
+    async fn the_reducer_stops_at_the_close() {
+        let harness = harness();
+        let (updates_tx, updates) = mpsc::unbounded_channel();
+        updates_tx
+            .send(auth("authorizationStateClosed"))
+            .expect("queued");
+        updates_tx.send(secret_chat_row(-40, 9)).expect("queued");
+        let store = Arc::clone(&harness.reducer.writer.store);
+        tokio::time::timeout(PATIENCE, run(harness.reducer, updates))
+            .await
+            .expect("the reducer kept running after the close");
+        assert!(
+            store.chat(-40).is_none(),
+            "an update after the close was applied"
+        );
+    }
+
+    /// Consumers re-read the store when an event arrives, so every event
+    /// must find the store already holding what it announces.
+    #[test]
+    fn every_event_finds_the_store_already_written() {
+        let mut harness = harness();
+        let events = harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": 3, "type": {"@type": "chatTypePrivate", "user_id": 3},
+                     "title": "Ann"},
+        }));
+        assert_eq!(events, [SemanticEvent::ChatUpdated { chat_id: 3 }]);
+        assert!(harness.store().chat(3).is_some());
+
+        let events =
+            harness.apply(json!({"@type": "updateChatTitle", "chat_id": 3, "title": "Anna"}));
+        assert!(
+            events.contains(&SemanticEvent::ChatUpdated { chat_id: 3 }),
+            "{events:?}"
+        );
+        assert_eq!(
+            harness.store().chat(3).map(|chat| chat.title),
+            Some("Anna".to_owned())
+        );
+
+        let events = harness.apply(json!({
+            "@type": "updateUser",
+            "user": {"@type": "user", "id": 3, "first_name": "Anna", "last_name": "",
+                     "type": {"@type": "userTypeRegular"}, "status": {"@type": "userStatusEmpty"}},
+        }));
+        assert!(
+            events.contains(&SemanticEvent::UserUpdated { user_id: 3 }),
+            "{events:?}"
+        );
+        assert_eq!(
+            harness.store().user(3).map(|user| user.first_name),
+            Some("Anna".to_owned())
+        );
+
+        // A deletion TDLib makes only from its cache is no news and leaves
+        // the message cache alone.
+        harness.reducer.messages.lock_unpoisoned().insert(Message {
+            chat_id: 3,
+            ..test_message(5, 0, 3, false)
+        });
+        let events = harness.apply(json!({
+            "@type": "updateDeleteMessages", "chat_id": 3, "message_ids": [5],
+            "is_permanent": false, "from_cache": true,
+        }));
+        assert_eq!(events, []);
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(3, 5)
+            .is_some());
+        let events = harness.apply(json!({
+            "@type": "updateDeleteMessages", "chat_id": 3, "message_ids": [5],
+            "is_permanent": true, "from_cache": false,
+        }));
+        assert_eq!(
+            events,
+            [SemanticEvent::HistoryChanged {
+                chat_id: 3,
+                change: HistoryChange::Deleted(vec![5])
+            }]
+        );
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(3, 5)
+            .is_none());
+    }
+
+    fn text_message(chat_id: ChatId, id: MessageId) -> Value {
+        json!({
+            "@type": "message", "id": id, "chat_id": chat_id,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 3},
+            "date": 1_700_000_000, "is_outgoing": false,
+            "content": {"@type": "messageText",
+                        "text": {"@type": "formattedText", "text": "hi", "entities": []}},
+        })
+    }
+
+    /// Every update the reducer handles reaches the store and is published:
+    /// none is dropped on the way, which a consumer re-reading the store
+    /// would never notice.
+    #[test]
+    fn every_update_kind_is_written_and_published() {
+        let mut harness = harness();
+        harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": 3, "type": {"@type": "chatTypePrivate", "user_id": 3},
+                     "title": "Ann"},
+        }));
+        harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": -100,
+                     "type": {"@type": "chatTypeSupergroup", "supergroup_id": 11, "is_channel": false},
+                     "title": "Club"},
+        }));
+        harness.apply(json!({
+            "@type": "updateNewChat",
+            "chat": {"@type": "chat", "id": -12,
+                     "type": {"@type": "chatTypeBasicGroup", "basic_group_id": 12},
+                     "title": "Team"},
+        }));
+        harness.apply(json!({
+            "@type": "updateUser",
+            "user": {"@type": "user", "id": 3, "first_name": "Ann", "last_name": "",
+                     "type": {"@type": "userTypeRegular"}, "status": {"@type": "userStatusEmpty"}},
+        }));
+        harness.apply(
+            json!({"@type": "updateSupergroup", "supergroup": {"@type": "supergroup", "id": 11,
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0}}}),
+        );
+        harness.apply(
+            json!({"@type": "updateBasicGroup", "basic_group": {"@type": "basicGroup", "id": 12,
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0}}}),
+        );
+        harness.apply(
+            json!({"@type": "updateNotificationGroup", "notification_group_id": 16,
+            "type": {"@type": "notificationGroupTypeMessages"}, "chat_id": 3,
+            "notification_settings_chat_id": 3, "notification_sound_id": "0", "total_count": 0,
+            "added_notifications": [], "removed_notification_ids": []}),
+        );
+        let main = json!({"@type": "chatPosition", "list": {"@type": "chatListMain"},
+                          "order": "10", "is_pinned": false});
+        let mut failed = text_message(3, 62);
+        failed["sending_state"] = json!({"@type": "messageSendingStateFailed",
+            "error": {"@type": "error", "code": 420, "message": "FLOOD"}, "can_retry": false});
+        let updates = [
+            json!({"@type": "updateNotification", "notification_group_id": 16,
+                   "notification": {"@type": "notification", "id": 1, "date": 0, "is_silent": false,
+                                    "type": {"@type": "notificationTypeNewSecretChat"}}}),
+            json!({"@type": "updateChatFolders", "chat_folders": [], "main_chat_list_position": 0,
+                   "are_tags_enabled": false}),
+            json!({"@type": "updateChatPhoto", "chat_id": 3, "photo": {"@type": "chatPhotoInfo",
+                   "small": {"@type": "file", "id": 40}, "big": {"@type": "file", "id": 41}}}),
+            json!({"@type": "updateChatPosition", "chat_id": 3, "position": main}),
+            json!({"@type": "updateChatLastMessage", "chat_id": 3,
+                   "last_message": text_message(3, 50), "positions": [main]}),
+            json!({"@type": "updateChatDraftMessage", "chat_id": 3, "positions": [main],
+                   "draft_message": {"@type": "draftMessage", "date": 1,
+                       "input_message_text": {"@type": "inputMessageText",
+                           "text": {"@type": "formattedText", "text": "draft", "entities": []}}}}),
+            json!({"@type": "updateChatReadInbox", "chat_id": 3, "last_read_inbox_message_id": 50,
+                   "unread_count": 2}),
+            json!({"@type": "updateChatReadOutbox", "chat_id": 3, "last_read_outbox_message_id": 50}),
+            json!({"@type": "updateChatUnreadMentionCount", "chat_id": 3, "unread_mention_count": 2}),
+            json!({"@type": "updateChatUnreadReactionCount", "chat_id": 3, "unread_reaction_count": 2}),
+            json!({"@type": "updateMessageMentionRead", "chat_id": 3, "message_id": 50,
+                   "unread_mention_count": 1}),
+            json!({"@type": "updateMessageUnreadReactions", "chat_id": 3, "message_id": 50,
+                   "unread_reactions": [], "unread_reaction_count": 1}),
+            json!({"@type": "updateChatNotificationSettings", "chat_id": 3,
+                   "notification_settings": {"@type": "chatNotificationSettings",
+                       "use_default_mute_for": false, "mute_for": 3600}}),
+            json!({"@type": "updateScopeNotificationSettings",
+                   "scope": {"@type": "notificationSettingsScopeGroupChats"},
+                   "notification_settings": {"@type": "scopeNotificationSettings", "mute_for": 3600}}),
+            json!({"@type": "updateChatIsMarkedAsUnread", "chat_id": 3, "is_marked_as_unread": true}),
+            json!({"@type": "updateChatPermissions", "chat_id": -100,
+                   "permissions": {"@type": "chatPermissions", "can_send_basic_messages": false}}),
+            json!({"@type": "updateChatActionBar", "chat_id": 3,
+                   "action_bar": {"@type": "chatActionBarReportSpam", "can_unarchive": false}}),
+            json!({"@type": "updateChatBlockList", "chat_id": 3,
+                   "block_list": {"@type": "blockListMain"}}),
+            json!({"@type": "updateForumTopicInfo", "info": {"@type": "forumTopicInfo",
+                   "chat_id": -100, "forum_topic_id": 7, "name": "News"}}),
+            json!({"@type": "updateChatViewAsTopics", "chat_id": -100, "view_as_topics": true}),
+            json!({"@type": "updateChatMessageAutoDeleteTime", "chat_id": 3,
+                   "message_auto_delete_time": 86400}),
+            json!({"@type": "updateUserFullInfo", "user_id": 3, "user_full_info": {
+                   "@type": "userFullInfo", "has_restricted_voice_and_video_note_messages": true}}),
+            json!({"@type": "updateSupergroup", "supergroup": {"@type": "supergroup", "id": 11,
+                   "status": {"@type": "chatMemberStatusLeft"}}}),
+            json!({"@type": "updateBasicGroup", "basic_group": {"@type": "basicGroup", "id": 12,
+                   "status": {"@type": "chatMemberStatusLeft"}}}),
+            json!({"@type": "updateUserStatus", "user_id": 3,
+                   "status": {"@type": "userStatusOnline", "expires": 1}}),
+            json!({"@type": "updateChatOnlineMemberCount", "chat_id": -100, "online_member_count": 4}),
+            json!({"@type": "updateChatAction", "chat_id": 3,
+                   "sender_id": {"@type": "messageSenderUser", "user_id": 3},
+                   "action": {"@type": "chatActionTyping"}}),
+            json!({"@type": "updateFile", "file": {"@type": "file", "id": 40, "size": 10}}),
+            json!({"@type": "updateCall", "call": {"@type": "call", "id": 14, "user_id": 3,
+                   "state": {"@type": "callStateReady"}}}),
+            json!({"@type": "updateGroupCall", "group_call": {"@type": "groupCall", "id": 15}}),
+            json!({"@type": "updateGroupCallParticipant", "group_call_id": 15,
+                   "participant": {"@type": "groupCallParticipant",
+                       "participant_id": {"@type": "messageSenderUser", "user_id": 3}, "order": "1"}}),
+            json!({"@type": "updateChatVideoChat", "chat_id": -100,
+                   "video_chat": {"@type": "videoChat", "group_call_id": 15, "has_participants": true}}),
+            json!({"@type": "updateNewCallSignalingData", "call_id": 14, "data": "AQ=="}),
+            json!({"@type": "updateNewMessage", "message": text_message(3, 60)}),
+            json!({"@type": "updateMessageIsPinned", "chat_id": 3, "message_id": 60, "is_pinned": true}),
+            json!({"@type": "updateMessageInteractionInfo", "chat_id": 3, "message_id": 60,
+                   "interaction_info": {"@type": "messageInteractionInfo", "view_count": 5}}),
+            json!({"@type": "updateMessageSendSucceeded", "message": text_message(3, 70),
+                   "old_message_id": 61}),
+            json!({"@type": "updateMessageSendFailed", "message": failed,
+                   "old_message_id": 61, "error": {"@type": "error", "code": 400, "message": "NO"}}),
+            json!({"@type": "updateMessageContent", "chat_id": 3, "message_id": 60,
+                   "new_content": {"@type": "messageText",
+                       "text": {"@type": "formattedText", "text": "edited", "entities": []}}}),
+            json!({"@type": "updateMessageContentOpened", "chat_id": 3, "message_id": 60}),
+        ];
+        use crate::events::{ChatListChangeKind, HistoryChange as Change};
+        use crate::types::{ChatListKey, NotificationKey};
+        use SemanticEvent::*;
+        let row = |chat_id| ChatListChanged {
+            list: ChatListKey::Main,
+            chat_id,
+            kind: ChatListChangeKind::Updated,
+        };
+        let chat = |chat_id| ChatUpdated { chat_id };
+        let history = |change| HistoryChanged { chat_id: 3, change };
+        let expected: [Vec<SemanticEvent>; 40] = [
+            vec![NotificationChanged {
+                key: NotificationKey {
+                    group_id: 16,
+                    id: 1,
+                },
+                removed: false,
+            }],
+            vec![ChatFoldersChanged],
+            vec![chat(3)],
+            vec![ChatListChanged {
+                list: ChatListKey::Main,
+                chat_id: 3,
+                kind: ChatListChangeKind::Moved,
+            }],
+            vec![row(3)],
+            vec![row(3), chat(3)],
+            vec![row(3)],
+            vec![history(Change::OutboxReadStateChanged {
+                previous: 0,
+                current: 50,
+            })],
+            vec![row(3)],
+            vec![row(3)],
+            vec![row(3)],
+            vec![row(3)],
+            vec![row(3)],
+            // The group scope's chats are in no list here: nothing to redraw.
+            vec![],
+            vec![row(3)],
+            vec![chat(-100)],
+            vec![chat(3)],
+            vec![row(3), chat(3)],
+            vec![TopicUpdated {
+                chat_id: -100,
+                topic_id: 7,
+            }],
+            vec![chat(-100)],
+            vec![chat(3)],
+            vec![row(3), chat(3)],
+            vec![chat(-100)],
+            vec![chat(-12)],
+            vec![row(3), chat(3), UserUpdated { user_id: 3 }],
+            vec![chat(-100)],
+            vec![chat(3)],
+            vec![FileUpdated { file_id: 40 }],
+            vec![CallUpdated { call_id: 14 }],
+            vec![GroupCallUpdated { group_call_id: 15 }],
+            vec![GroupCallParticipantsChanged { group_call_id: 15 }],
+            vec![chat(-100)],
+            vec![CallSignalingData {
+                call_id: 14,
+                sequence: 1,
+            }],
+            vec![history(Change::NewMessage(60))],
+            vec![history(Change::Edited(60))],
+            vec![history(Change::Edited(60))],
+            vec![history(Change::SendSucceeded {
+                old_id: 61,
+                new_id: 70,
+            })],
+            // The message's own failure, not the update's summary, is told.
+            vec![history(Change::SendFailed {
+                old_id: 61,
+                new_id: 62,
+                error: "FLOOD".into(),
+                can_retry: false,
+            })],
+            vec![history(Change::Edited(60))],
+            vec![history(Change::Edited(60))],
+        ];
+        for (update, expected) in updates.into_iter().zip(expected) {
+            let kind = update["@type"].as_str().unwrap_or("").to_owned();
+            assert_eq!(harness.apply(update), expected, "{kind}");
+        }
+        // Two kinds publish nothing and are read where they are kept.
+        harness.apply(json!({"@type": "updateConnectionState",
+                             "state": {"@type": "connectionStateReady"}}));
+        assert_eq!(
+            *harness.reducer.connection_tx.borrow(),
+            ConnectionState::Ready
+        );
+        harness.apply(json!({"@type": "updateOption", "name": "my_id",
+                             "value": {"@type": "optionValueInteger", "value": "777"}}));
+        let store = harness.store();
+        assert_eq!(store.my_id(), 777);
+        assert!(store.scope_is_muted(crate::account::NotificationScope::Group));
+        assert_eq!(store.file(40).map(|file| file.size), Some(10));
+        assert!(store.call(14).is_some() && store.group_call(15).is_some());
+        assert_eq!(store.group_call_participants(15).len(), 1);
+        assert_eq!(store.chat_id_for_group_call(15), Some(-100));
+        let ann = store.chat(3).expect("the chat");
+        assert_eq!(ann.last_read_inbox_message_id, 50);
+        assert_eq!(ann.unread_count, 2);
+        assert!(ann.is_marked_as_unread && ann.is_blocked());
+        assert_eq!(ann.message_auto_delete_time, 86400);
+        assert!(!store.send_rights(-100).text);
+        assert!(harness
+            .reducer
+            .messages
+            .lock_unpoisoned()
+            .get(3, 60)
+            .is_some());
+    }
+
     fn bootstrap(auth_rx: watch::Receiver<AuthState>) -> BootstrapConfig {
         BootstrapConfig {
             api_id: 1,
@@ -1478,22 +2081,28 @@ mod tests {
         let mut waiting = std::pin::pin!(retry_requested(&bootstrap, first));
         // Polled once, so it is parked on the press the way the reducer is.
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), waiting.as_mut())
-                .await
-                .is_err(),
+            poll_once(waiting.as_mut()).await.is_pending(),
             "it retried before anyone pressed"
         );
         request_database_retry(&bootstrap.retry);
         request_database_retry(&bootstrap.retry);
         assert!(waiting.await, "the press was not heard");
 
+        // `notify_waiters` stores no permit for a waiter that came later,
+        // so one poll settles it.
         let second = std::pin::pin!(bootstrap.retry.notified());
-        let stale = tokio::time::timeout(
-            Duration::from_millis(100),
-            retry_requested(&bootstrap, second),
-        )
-        .await;
-        assert!(stale.is_err(), "a press from before the refusal retried it");
+        let stale = std::pin::pin!(retry_requested(&bootstrap, second));
+        assert!(
+            poll_once(stale).await.is_pending(),
+            "a press from before the refusal retried it"
+        );
+    }
+
+    /// Polls `future` once and gives back what that poll said.
+    async fn poll_once<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+    ) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|context| std::task::Poll::Ready(future.as_mut().poll(context))).await
     }
 
     /// A press the moment the refusal is published is heard: the wait is

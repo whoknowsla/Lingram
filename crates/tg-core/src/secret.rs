@@ -146,6 +146,10 @@ mod tests {
         assert!(options.contains(&1), "a one-second burn must be offered");
         assert!(options.contains(&15));
         assert_eq!(options.last(), Some(&(60 * 60 * 24 * 7)));
+        // Every second to fifteen, then 30 s, a minute, an hour, a day.
+        let mut expected: Vec<i64> = (0..=15).collect();
+        expected.extend([30, 60, 3_600, 86_400, 604_800]);
+        assert_eq!(options, expected);
     }
 
     #[test]

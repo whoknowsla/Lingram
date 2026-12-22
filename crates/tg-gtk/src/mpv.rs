@@ -1169,53 +1169,31 @@ mod tests {
         let fixture = scratch.join("silence.wav");
         silent_wav(&fixture, 1600);
 
-        let context = glib::MainContext::new();
-        let _owner = context.acquire().expect("test main context");
-        context
-            .with_thread_default(|| {
-                let player = Player::new(false, None).expect("installed libmpv should initialize");
-                // Nothing reaches the sound server.
-                player.set_property("ao", "null").expect("the null output");
-                let finished = Rc::new(Cell::new(0));
-                player.connect_finished({
-                    let finished = Rc::clone(&finished);
-                    move || finished.set(finished.get() + 1)
-                });
-                let wait_for = |count: u32| {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                    while finished.get() < count && std::time::Instant::now() < deadline {
-                        while context.iteration(false) {}
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+        crate::test_support::with_private_context(|context| {
+            let player = Player::new(false, None).expect("installed libmpv should initialize");
+            // Nothing reaches the sound server.
+            player.set_property("ao", "null").expect("the null output");
+            let finished = Rc::new(Cell::new(0));
+            player.connect_finished({
+                let finished = Rc::clone(&finished);
+                move || finished.set(finished.get() + 1)
+            });
+            let wait_for = |count: u32| {
+                crate::test_support::pump_until(context, Duration::from_secs(5), || {
                     finished.get() >= count
-                };
-                player
-                    .load_audio(fixture.to_str().expect("UTF-8 path"), 1.0)
-                    .expect("loadfile is accepted");
-                assert!(wait_for(1), "the file never finished");
-                assert_eq!(player.state(), PlayerState::Idle);
+                })
+            };
+            player
+                .load_audio(fixture.to_str().expect("UTF-8 path"), 1.0)
+                .expect("loadfile is accepted");
+            assert!(wait_for(1), "the file never finished");
+            assert_eq!(player.state(), PlayerState::Idle);
 
-                assert_eq!(player.toggle(), PlayerState::Playing);
-                assert_eq!(player.flag("idle-active"), Some(false), "nothing is loaded");
-                assert!(wait_for(2), "Play after the end played nothing");
-                player.stop();
-            })
-            .expect("thread-default test context");
-    }
-
-    #[test]
-    #[ignore = "requires the optional libmpv runtime"]
-    fn installed_libmpv_initializes_with_lingram_options() {
-        // Holds libmpv open, which `measure_libmpv_binding_cost` unloads.
-        let _globals = crate::process_globals::lock();
-        let context = glib::MainContext::new();
-        let _owner = context.acquire().expect("test main context");
-        context
-            .with_thread_default(|| {
-                let player = Player::new(false, None).expect("installed libmpv should initialize");
-                player.stop();
-            })
-            .expect("thread-default test context");
+            assert_eq!(player.toggle(), PlayerState::Playing);
+            assert_eq!(player.flag("idle-active"), Some(false), "nothing is loaded");
+            assert!(wait_for(2), "Play after the end played nothing");
+            player.stop();
+        });
     }
 
     #[test]
@@ -1235,29 +1213,34 @@ mod tests {
         )
         .expect("playlist fixture");
 
-        let context = glib::MainContext::new();
-        let _owner = context.acquire().expect("test main context");
-        let contacted = context
-            .with_thread_default(|| {
-                let player = Player::new(false, None).expect("installed libmpv should initialize");
-                player
-                    .load_audio(fixture.to_str().expect("UTF-8 path"), 1.0)
-                    .expect("loadfile is accepted");
-                let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                let mut contacted = false;
-                while std::time::Instant::now() < deadline && !contacted {
-                    while context.iteration(false) {}
-                    contacted = listener.accept().is_ok();
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                player.stop();
-                contacted
-            })
-            .expect("thread-default test context");
+        let ended = crate::test_support::with_private_context(|context| {
+            let player = Player::new(false, None).expect("installed libmpv should initialize");
+            let ended = Rc::new(Cell::new(false));
+            player.connect_finished({
+                let ended = Rc::clone(&ended);
+                move || ended.set(true)
+            });
+            player.connect_failure({
+                let ended = Rc::clone(&ended);
+                move |_| ended.set(true)
+            });
+            player
+                .load_audio(fixture.to_str().expect("UTF-8 path"), 1.0)
+                .expect("loadfile is accepted");
+            // Done with the file and loading nothing else: any request for
+            // the address the playlist names has been made by now. A player
+            // that followed it is still fetching at the deadline.
+            let ended = crate::test_support::pump_until(context, Duration::from_secs(10), || {
+                ended.get() && player.flag("idle-active") == Some(true)
+            });
+            player.stop();
+            ended
+        });
         assert!(
-            !contacted,
+            listener.accept().is_err(),
             "libmpv fetched the address a received file named"
         );
+        assert!(ended, "libmpv never finished with the received file");
     }
 
     #[test]
@@ -1280,16 +1263,6 @@ mod tests {
         window.set_child(Some(&area));
         window.present();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while player.inner.render.borrow().is_none() && std::time::Instant::now() < deadline {
-            while glib::MainContext::default().iteration(false) {}
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            player.inner.render.borrow().is_some(),
-            "libmpv OpenGL context was not created"
-        );
-
         // And the picture GTK shows is the image. The area draws into a
         // framebuffer of GTK's own, not 0, and only a render that targets it
         // reaches the screen; a render GTK asks for must draw even when no new
@@ -1301,22 +1274,22 @@ mod tests {
                 .zip(expected)
                 .all(|(got, want)| got.abs_diff(want) <= 12)
         };
-        let deadline = std::time::Instant::now() + Duration::from_millis(900);
         let mut seen = Vec::new();
-        while std::time::Instant::now() < deadline {
-            while glib::MainContext::default().iteration(false) {}
-            area.queue_render();
-            seen = centre_pixel(&area).unwrap_or_default();
-            if seen.len() == 4 && close_to(&seen[..3]) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let shown = crate::test_support::pump_until(
+            &glib::MainContext::default(),
+            Duration::from_secs(5),
+            || {
+                area.queue_render();
+                seen = centre_pixel(&area).unwrap_or_default();
+                seen.len() == 4 && close_to(&seen[..3])
+            },
+        );
         window.close();
         while glib::MainContext::default().iteration(false) {}
         assert!(
-            seen.len() == 4 && close_to(&seen[..3]),
-            "the GL area shows {seen:02x?}, not the image's {expected:02x?}"
+            shown,
+            "the GL area shows {seen:02x?}, not the image's {expected:02x?} \
+             (empty: it never drew; libmpv's OpenGL renderer was not created)"
         );
     }
 

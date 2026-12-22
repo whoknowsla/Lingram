@@ -391,15 +391,7 @@ impl Session {
             .handle
             .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
             .await?;
-        let mut settings = chat["notification_settings"].clone();
-        if !settings.is_object() {
-            return Err(TdError::Decode(
-                "getChat returned no notification settings".into(),
-            ));
-        }
-        settings["use_default_mute_for"] = Value::Bool(false);
-        // A long-but-valid duration that stands for "mute indefinitely".
-        settings["mute_for"] = Value::from(if muted { 632_053_052_i64 } else { 0 });
+        let settings = muted_chat_settings(&chat, muted)?;
         self.handle
             .send_raw(json!({
                 "@type": "setChatNotificationSettings",
@@ -522,12 +514,7 @@ impl Session {
     /// title, keeping raw TDLib objects below the GTK boundary.
     pub async fn chat_profile(&self, chat_id: ChatId) -> TdResult<ChatProfile> {
         let chat = self.chat_or_fetch(chat_id).await?;
-        let is_saved_messages = match chat.kind {
-            ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
-                user_id != 0 && user_id == self.store.my_id()
-            }
-            _ => false,
-        };
+        let is_saved_messages = chat.is_saved_messages(self.store.my_id());
         // Needs the member status, the peer and the secret chat's state,
         // which the profile itself does not carry.
         let can_set_auto_delete = crate::permissions::can_change_auto_delete(
@@ -760,15 +747,7 @@ impl Session {
         narrowing: crate::types::SearchNarrowing,
     ) -> TdResult<ChatMessageSearchPage> {
         let chat = self.chat_or_fetch(chat_id).await?;
-        let secret_chat = matches!(chat.kind, ChatKind::Secret { .. });
-        if secret_chat && narrowing.sender.is_some() {
-            return Err(TdError::Decode(
-                "a secret chat cannot be searched by sender".into(),
-            ));
-        }
-        // An empty query goes to `searchChatMessages` in every chat, as the
-        // shared-media lists do: that is the request TDLib names for it.
-        let secret = secret_chat && !query.trim().is_empty();
+        let secret = secret_search(&chat.kind, query, &narrowing)?;
         let request = chat_message_search_request(
             chat_id, topic, query, secret, next, limit, None, narrowing,
         );
@@ -1108,9 +1087,98 @@ fn delete_chat_requests(chat: &Chat, still_member: bool, revoke: bool) -> Vec<Va
     }
 }
 
+/// The chat's notification settings, whole, with only its own mute
+/// changed: `setChatNotificationSettings` replaces every field, so the sound,
+/// the preview and the mention settings are carried as `getChat` gave them.
+fn muted_chat_settings(chat: &Value, muted: bool) -> TdResult<Value> {
+    let mut settings = chat["notification_settings"].clone();
+    if !settings.is_object() {
+        return Err(TdError::Decode(
+            "getChat returned no notification settings".into(),
+        ));
+    }
+    settings["use_default_mute_for"] = Value::Bool(false);
+    // A long-but-valid duration that stands for "mute indefinitely".
+    settings["mute_for"] = Value::from(if muted { 632_053_052_i64 } else { 0 });
+    Ok(settings)
+}
+
+/// Whether a search of a chat of `kind` is `searchSecretMessages` rather
+/// than `searchChatMessages`, or an error for a search TDLib cannot make. An
+/// empty query goes to `searchChatMessages` in every chat, as the shared
+/// media lists do: that is the request TDLib names for it. A secret chat
+/// cannot be searched by sender.
+fn secret_search(
+    kind: &ChatKind,
+    query: &str,
+    narrowing: &crate::types::SearchNarrowing,
+) -> TdResult<bool> {
+    let secret_chat = matches!(kind, ChatKind::Secret { .. });
+    if secret_chat && narrowing.sender.is_some() {
+        return Err(TdError::Decode(
+            "a secret chat cannot be searched by sender".into(),
+        ));
+    }
+    Ok(secret_chat && !query.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A whole-object write: what is not being changed goes back as it was.
+    #[test]
+    fn muting_a_chat_carries_its_other_notification_settings() {
+        let chat = json!({"notification_settings": {
+            "@type": "chatNotificationSettings",
+            "use_default_mute_for": true, "mute_for": 0,
+            "use_default_sound": false, "sound_id": "42",
+            "use_default_show_preview": false, "show_preview": false,
+            "disable_mention_notifications": true,
+            "a_field_from_a_later_schema": 7,
+        }});
+        for (muted, mute_for) in [(true, 632_053_052), (false, 0)] {
+            let settings = muted_chat_settings(&chat, muted).expect("settings");
+            assert_eq!(settings["@type"], "chatNotificationSettings");
+            assert_eq!(settings["use_default_mute_for"], false);
+            assert_eq!(settings["mute_for"], mute_for);
+            for field in [
+                "use_default_sound",
+                "sound_id",
+                "use_default_show_preview",
+                "show_preview",
+                "disable_mention_notifications",
+                "a_field_from_a_later_schema",
+            ] {
+                assert_eq!(
+                    settings[field], chat["notification_settings"][field],
+                    "{field}"
+                );
+            }
+        }
+        assert!(muted_chat_settings(&json!({}), true).is_err());
+    }
+
+    #[test]
+    fn only_a_secret_chat_searched_for_words_uses_the_secret_search() {
+        let secret = ChatKind::Secret {
+            secret_chat_id: 9,
+            user_id: 7,
+        };
+        let private = ChatKind::Private { user_id: 7 };
+        let plain = crate::types::SearchNarrowing::default();
+        assert_eq!(secret_search(&secret, "x", &plain).ok(), Some(true));
+        assert_eq!(secret_search(&secret, "", &plain).ok(), Some(false));
+        assert_eq!(secret_search(&secret, "   ", &plain).ok(), Some(false));
+        assert_eq!(secret_search(&private, "x", &plain).ok(), Some(false));
+        let by_sender = crate::types::SearchNarrowing {
+            sender: Some(crate::types::MessageSender::User(7)),
+            pinned: false,
+        };
+        assert!(secret_search(&secret, "x", &by_sender).is_err());
+        assert!(secret_search(&secret, "", &by_sender).is_err());
+        assert_eq!(secret_search(&private, "x", &by_sender).ok(), Some(false));
+    }
 
     /// A custom title is spoken in the member's row, so a right-to-left
     /// override hidden in it must not reorder what the row says.
@@ -1136,6 +1204,50 @@ mod tests {
         let entry = member_entry(&channel, None, |_| Some("News".into())).expect("a chat");
         assert_eq!((entry.user_id, entry.name.as_str()), (0, "News"));
         assert!(member_entry(&json!({"@type": "chatMember"}), None, |_| None).is_none());
+    }
+
+    /// A member whose name is blank is still called something.
+    #[test]
+    fn a_member_with_a_blank_name_is_named_by_id() {
+        let raw = json!({
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderUser", "user_id": 7},
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let blank = crate::types::test_user(7, "  ", "");
+        let entry = member_entry(&raw, Some(blank), |_| None).expect("a user member");
+        assert_eq!(entry.name, t!("core-user-fallback-name", id = "7"));
+        let named = crate::types::test_user(7, "Ada", "");
+        let entry = member_entry(&raw, Some(named), |_| None).expect("a user member");
+        assert_eq!(entry.name, "Ada");
+    }
+
+    /// Who may answer join requests gets the entry even when counting them
+    /// failed; anyone else gets no entry and no request is made.
+    #[test]
+    fn the_join_request_entry_is_open_only_to_those_who_may_answer() {
+        let session = Session::refusing();
+        let group = crate::types::Chat {
+            kind: ChatKind::Supergroup { is_channel: false },
+            ..crate::types::test_chat(-100, "Club")
+        };
+        let facts = |status: Value| {
+            crate::test_support::block_on(
+                session.join_request_facts(&group, &json!({"status": status})),
+                std::time::Duration::from_secs(5),
+            )
+            .expect("a refusal answers at once")
+        };
+        assert_eq!(
+            facts(json!({"@type": "chatMemberStatusMember", "member_until_date": 0})),
+            (false, 0)
+        );
+        assert_eq!(
+            facts(
+                json!({"@type": "chatMemberStatusCreator", "is_anonymous": false, "is_member": true})
+            ),
+            (true, 0)
+        );
     }
 
     /// A restriction is a remote sentence and is cleaned like one; a null

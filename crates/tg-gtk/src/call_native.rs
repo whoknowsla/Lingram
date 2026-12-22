@@ -3215,6 +3215,24 @@ mod tests {
         }
     }
 
+    fn speaker(name: &str, id: &str) -> MediaDevice {
+        MediaDevice {
+            name: name.into(),
+            metadata: serde_json::json!({"is_microphone": false, "id": id}).to_string(),
+        }
+    }
+
+    /// An HDMI output nobody uses, listed first, and a USB headset.
+    fn hdmi_and_headset() -> DeviceInventory {
+        DeviceInventory {
+            speakers: vec![
+                speaker("Unused HDMI", "hdmi"),
+                speaker("USB headset", "usb"),
+            ],
+            ..Default::default()
+        }
+    }
+
     fn named(id: &str) -> DevicePreference {
         DevicePreference {
             name: id.into(),
@@ -3379,19 +3397,7 @@ mod tests {
 
     #[test]
     fn automatic_output_uses_the_reported_pulse_default_not_list_order() {
-        let inventory = DeviceInventory {
-            speakers: vec![
-                MediaDevice {
-                    name: "Unused HDMI".into(),
-                    metadata: r#"{"is_microphone":false,"id":"hdmi"}"#.into(),
-                },
-                MediaDevice {
-                    name: "USB headset".into(),
-                    metadata: r#"{"is_microphone":false,"id":"usb"}"#.into(),
-                },
-            ],
-            ..Default::default()
-        };
+        let inventory = hdmi_and_headset();
         let selected = inventory
             .resolve_with_default(
                 DeviceKind::Speaker,
@@ -3407,19 +3413,7 @@ mod tests {
         // Settings stores the platform id, which is all GStreamer and
         // NTgCalls have in common; a call must still find its own device
         // from it, or picking a speaker would only affect voice messages.
-        let inventory = DeviceInventory {
-            speakers: vec![
-                MediaDevice {
-                    name: "Unused HDMI".into(),
-                    metadata: r#"{"is_microphone":false,"id":"hdmi"}"#.into(),
-                },
-                MediaDevice {
-                    name: "USB headset".into(),
-                    metadata: r#"{"is_microphone":false,"id":"usb"}"#.into(),
-                },
-            ],
-            ..Default::default()
-        };
+        let inventory = hdmi_and_headset();
         let selected = inventory
             .resolve_with_default(
                 DeviceKind::Speaker,
@@ -3435,19 +3429,7 @@ mod tests {
 
     #[test]
     fn removed_explicit_output_falls_back_to_the_current_system_default() {
-        let inventory = DeviceInventory {
-            speakers: vec![
-                MediaDevice {
-                    name: "Unused HDMI".into(),
-                    metadata: r#"{"is_microphone":false,"id":"hdmi"}"#.into(),
-                },
-                MediaDevice {
-                    name: "USB headset".into(),
-                    metadata: r#"{"is_microphone":false,"id":"usb"}"#.into(),
-                },
-            ],
-            ..Default::default()
-        };
+        let inventory = hdmi_and_headset();
         let selected = inventory
             .resolve_with_default(
                 DeviceKind::Speaker,
@@ -3475,49 +3457,17 @@ mod tests {
         // direction only: NTgCalls enables incoming audio solely on the
         // strength of the description's first audio slot, so a speaker left
         // in the slot named after it is silence with no error.
-        let config = EngineConfig {
-            user_id: 1,
-            is_outgoing: true,
-            is_video: false,
-            camera_enabled: false,
-            protocol: CallProtocol {
-                udp_p2p: true,
-                udp_reflector: true,
-                min_layer: 92,
-                max_layer: 92,
-                library_versions: Vec::new(),
-            },
-            servers: Vec::new(),
-            encryption_key: Vec::new(),
-            allow_p2p: true,
-            custom_parameters: None,
-            microphone: Some(MediaDevice {
-                name: "Headset microphone".into(),
-                metadata: r#"{"is_microphone":true,"id":"in"}"#.into(),
-            }),
-            speaker: Some(MediaDevice {
-                name: "Headset".into(),
-                metadata: r#"{"is_microphone":false,"id":"out"}"#.into(),
-            }),
-            camera: None,
-        };
+        let microphone = microphone("in");
+        let speaker = speaker("Headset", "out");
 
         assert_eq!(
-            audio_device_for(
-                NTG_STREAM_MODE_PLAYBACK,
-                config.microphone.as_ref(),
-                config.speaker.as_ref()
-            )
-            .map(MediaDevice::id),
+            audio_device_for(NTG_STREAM_MODE_PLAYBACK, Some(&microphone), Some(&speaker))
+                .map(MediaDevice::id),
             Some("out".to_owned())
         );
         assert_eq!(
-            audio_device_for(
-                NTG_STREAM_MODE_CAPTURE,
-                config.microphone.as_ref(),
-                config.speaker.as_ref()
-            )
-            .map(MediaDevice::id),
+            audio_device_for(NTG_STREAM_MODE_CAPTURE, Some(&microphone), Some(&speaker))
+                .map(MediaDevice::id),
             Some("in".to_owned())
         );
     }

@@ -835,6 +835,8 @@ mod tests {
         assert!(private.only_for_self && !private.notify);
         assert!(!pin_choices(&ChatKind::Private { user_id: 7 }, true).asks_anything());
         assert!(!pin_choices(&ChatKind::Supergroup { is_channel: true }, false).asks_anything());
+        // Either question alone is something to ask.
+        assert!(group.asks_anything() && private.asks_anything());
     }
 
     fn items<T: Copy>(entries: &[MenuEntry<T>]) -> Vec<T> {
@@ -1317,6 +1319,11 @@ mod tests {
         assert!(!chat_menu(&context)
             .iter()
             .any(|entry| matches!(entry, MenuEntry::Submenu { .. })));
+        // An ordinary chat in the main list can be archived; the same chat
+        // TDLib would refuse to archive is offered no such entry.
+        assert!(MenuEntry::actions(&chat_menu(&context)).contains(&ChatAction::Archive));
+        context.can_be_archived = false;
+        assert!(!MenuEntry::actions(&chat_menu(&context)).contains(&ChatAction::Archive));
     }
 
     #[test]
@@ -1355,6 +1362,82 @@ mod tests {
         assert!(!items(&chat_menu(&context))
             .iter()
             .any(|entry| matches!(entry, ChatAction::Block { .. } | ChatAction::Unblock { .. })));
+    }
+
+    #[test]
+    fn each_attach_entry_is_named_from_the_catalog() {
+        for (action, key) in [
+            (AttachAction::Photo, "core-attach-photo"),
+            (AttachAction::File, "core-attach-file"),
+            (AttachAction::Poll, "core-attach-poll"),
+            (AttachAction::Contact, "core-attach-contact"),
+            (AttachAction::Location, "core-attach-location"),
+        ] {
+            assert_eq!(action.label(), tg_i18n::message(key, None), "{action:?}");
+            assert!(!action.label().is_empty());
+        }
+    }
+
+    /// The GTK layer dispatches a menu entry on its id, so no two actions of
+    /// one menu may share one; and only deleting is destructive.
+    #[test]
+    fn every_message_and_selection_action_has_its_own_id() {
+        use crate::types::MediaKind;
+        let message = [
+            MessageAction::Reply,
+            MessageAction::Edit,
+            MessageAction::React,
+            MessageAction::OpenComments,
+            MessageAction::ShowOriginal,
+            MessageAction::Pin,
+            MessageAction::Unpin,
+            MessageAction::Forward,
+            MessageAction::Delete,
+            MessageAction::Select,
+            MessageAction::Copy,
+            MessageAction::CopyLink,
+            MessageAction::OpenMedia(MediaKind::Photo),
+            MessageAction::OpenPoll,
+            MessageAction::InstantView,
+            MessageAction::SaveToSavedMessages,
+            MessageAction::SendAgain,
+            MessageAction::Details,
+            MessageAction::SearchFromSender,
+            MessageAction::SaveMedia,
+            MessageAction::Retry,
+            MessageAction::Report,
+            MessageAction::OpenContactChat,
+            MessageAction::AddContact,
+            MessageAction::CopyPhoneNumber,
+        ];
+        let ids: std::collections::HashSet<_> = message.iter().map(|a| a.id()).collect();
+        assert_eq!(ids.len(), message.len());
+        assert!(ids.iter().all(|id| !id.is_empty()));
+        assert_eq!(MessageAction::Reply.id(), "reply");
+        for action in message {
+            assert_eq!(
+                action.is_destructive(),
+                action == MessageAction::Delete,
+                "{action:?}"
+            );
+        }
+        let selection = [
+            SelectionAction::ForwardAll,
+            SelectionAction::DeleteAll,
+            SelectionAction::CopyAll,
+            SelectionAction::ReportAll,
+            SelectionAction::ClearSelection,
+        ];
+        let ids: std::collections::HashSet<_> = selection.iter().map(|a| a.id()).collect();
+        assert_eq!(ids.len(), selection.len());
+        assert_eq!(SelectionAction::ForwardAll.id(), "forward-all");
+        for action in selection {
+            assert_eq!(
+                action.is_destructive(),
+                action == SelectionAction::DeleteAll,
+                "{action:?}"
+            );
+        }
     }
 
     #[test]

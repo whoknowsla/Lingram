@@ -99,27 +99,22 @@ impl Session {
         formatted: &FormattedText,
     ) -> Result<(), SendFailure> {
         let limit = self.store.message_text_length_max();
-        let parts = crate::composer::split_formatted_text(formatted, limit);
+        let requests = text_message_requests(chat_id, topic, reply_to, formatted, limit);
+        let parts = requests.len();
         let mut sent_units = 0;
-        for (sent, part) in parts.iter().enumerate() {
-            let request = text_message_request(chat_id, topic, reply_to, part, sent == 0);
+        for (sent, (request, units)) in requests.into_iter().enumerate() {
             if let Err(error) = self.handle.send_raw(request).await {
                 if sent > 0 {
-                    tracing::warn!(
-                        sent,
-                        parts = parts.len(),
-                        %error,
-                        "a long message was sent only in part"
-                    );
+                    tracing::warn!(sent, parts, %error, "a long message was sent only in part");
                 }
                 return Err(SendFailure {
                     error,
                     sent_parts: sent,
-                    parts: parts.len(),
+                    parts,
                     unsent: crate::composer::formatted_text_from(formatted, sent_units),
                 });
             }
-            sent_units += part.text.encode_utf16().count();
+            sent_units += units;
         }
         Ok(())
     }

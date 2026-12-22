@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Lingram
+GenericName=Telegram Client
+GenericName[tr]=Telegram İstemcisi
+Comment=Use Telegram with a keyboard and a screen reader
+Comment[tr]=Telegram'ı klavye ve ekran okuyucuyla kullanın
+Exec=lingram
+Icon=dev.lingram.Lingram
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=Telegram;chat;messenger;messages;calls;accessibility;screen reader;Orca;
+Keywords[tr]=Telegram;sohbet;mesajlaşma;mesajlar;aramalar;erişilebilirlik;ekran okuyucu;Orca;
+StartupNotify=true
+SingleMainWindow=true

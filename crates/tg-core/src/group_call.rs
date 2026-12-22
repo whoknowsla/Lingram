@@ -496,6 +496,12 @@ mod tests {
             screen_share_entry(&joined_call(), Some(&me), true, false),
             ScreenShareEntry::Unavailable
         );
+        // Muted, but free to unmute: still a speaker, so still a presenter.
+        me.can_unmute_self = true;
+        assert_eq!(
+            screen_share_entry(&joined_call(), Some(&me), true, false),
+            ScreenShareEntry::Start
+        );
     }
 
     #[test]
@@ -763,6 +769,29 @@ mod tests {
         assert!(left
             .iter()
             .all(|item| item.participant_id != MessageSender::User(3)));
+
+        // Equal orders keep one stable sequence: people before chats, each
+        // by identifier, whatever order they arrived in.
+        let mut tied = vec![
+            participant(9, "5"),
+            participant(4, "5"),
+            participant(4, "5"),
+        ];
+        tied[2].participant_id = MessageSender::Chat(-100);
+        tied[1].participant_id = MessageSender::Chat(-200);
+        tied.push(participant(2, "5"));
+        sort_participants(&mut tied);
+        assert_eq!(
+            tied.iter()
+                .map(|item| item.participant_id)
+                .collect::<Vec<_>>(),
+            [
+                MessageSender::User(2),
+                MessageSender::User(9),
+                MessageSender::Chat(-200),
+                MessageSender::Chat(-100),
+            ]
+        );
     }
 
     /// On someone else's row the shortcut and the menu are derived from the

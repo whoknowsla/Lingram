@@ -1247,11 +1247,13 @@ mod tests {
                "type": {"@type": "textEntityTypeMentionName", "user_id": user_id}})
     }
 
-    fn formatted(text: &str, entities: Vec<Value>) -> FormattedText {
-        FormattedText {
-            text: text.into(),
-            entities: Value::Array(entities),
-        }
+    use crate::links::formatted;
+
+    /// A custom emoji on the two UTF-16 units at `offset`.
+    fn custom_emoji(offset: usize) -> Value {
+        json!({"@type": "textEntity", "offset": offset, "length": 2,
+               "type": {"@type": "textEntityTypeCustomEmoji",
+                        "custom_emoji_id": "5368324170671202286"}})
     }
 
     /// `**bold**` and nothing else: enough Markdown to tell what an edit
@@ -1640,9 +1642,7 @@ mod tests {
     /// every span between them is untouched and stays.
     #[test]
     fn formatting_between_two_changes_stays() {
-        let emoji = json!({"@type": "textEntity", "offset": 6, "length": 2,
-                           "type": {"@type": "textEntityTypeCustomEmoji",
-                                    "custom_emoji_id": "5368324170671202286"}});
+        let emoji = custom_emoji(6);
         let message = formatted(
             "hello 😀 world",
             vec![
@@ -1708,11 +1708,7 @@ mod tests {
     /// own span moves whole with it.
     #[test]
     fn a_surrogate_pair_beside_a_change_stays_whole() {
-        let emoji = |offset| {
-            json!({"@type": "textEntity", "offset": offset, "length": 2,
-                   "type": {"@type": "textEntityTypeCustomEmoji",
-                            "custom_emoji_id": "5368324170671202286"}})
-        };
+        let emoji = custom_emoji;
         let message = formatted("a😀b", vec![emoji(1)]);
         let edit = plain_edit(&message);
         for (typed, at) in [
@@ -2009,11 +2005,7 @@ mod tests {
     /// changed it is dropped, and surrogate pairs are never split.
     #[test]
     fn a_changed_custom_emoji_is_dropped_and_pairs_stay_whole() {
-        let emoji = |offset| {
-            json!({"@type": "textEntity", "offset": offset, "length": 2,
-                   "type": {"@type": "textEntityTypeCustomEmoji",
-                            "custom_emoji_id": "5368324170671202286"}})
-        };
+        let emoji = custom_emoji;
         let message = formatted("😀 hi 😀", vec![emoji(0), emoji(6)]);
         let edit = plain_edit(&message);
         // The second emoji replaced by another sharing its high surrogate.
@@ -2205,13 +2197,7 @@ mod tests {
     /// same split the sender made, entities moved with it.
     #[test]
     fn the_unsent_rest_continues_where_the_sent_parts_stop() {
-        let text = FormattedText {
-            text: "aaaa bbbb cccc".to_owned(),
-            entities: serde_json::json!([
-                {"@type": "textEntity", "offset": 10, "length": 4,
-                 "type": {"@type": "textEntityTypeBold"}}
-            ]),
-        };
+        let text = formatted("aaaa bbbb cccc", vec![entity(10, 4, "textEntityTypeBold")]);
         let parts = split_formatted_text(&text, 5);
         let first: usize = parts[0].text.encode_utf16().count();
         let rest = formatted_text_from(&text, first);
@@ -2453,15 +2439,13 @@ mod tests {
 
     #[test]
     fn split_preserves_entities_with_utf16_offsets() {
-        let text = FormattedText {
-            text: "aaaa bbbb".into(),
-            entities: serde_json::json!([
-                {"@type": "textEntity", "offset": 0, "length": 4,
-                 "type": {"@type": "textEntityTypeBold"}},
-                {"@type": "textEntity", "offset": 5, "length": 4,
-                 "type": {"@type": "textEntityTypeItalic"}},
-            ]),
-        };
+        let text = formatted(
+            "aaaa bbbb",
+            vec![
+                entity(0, 4, "textEntityTypeBold"),
+                entity(5, 4, "textEntityTypeItalic"),
+            ],
+        );
         let parts = split_formatted_text(&text, 5);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].text, "aaaa ");
@@ -2523,6 +2507,48 @@ mod tests {
         let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(joined, stacked);
         assert!(parts.iter().all(|p| p.text.encode_utf16().count() <= 4));
+    }
+
+    /// A long message breaks after the last space or newline in the second
+    /// half of a part, never earlier, and a last part that fits is sent
+    /// whole.
+    #[test]
+    fn a_long_message_breaks_at_a_space_or_newline_late_in_the_part() {
+        let texts = |text: &str, limit: usize| -> Vec<String> {
+            split_formatted_text(&FormattedText::plain(text), limit)
+                .into_iter()
+                .map(|part| part.text)
+                .collect()
+        };
+        assert_eq!(texts("aaaa bbbb b", 6), ["aaaa ", "bbbb b"]);
+        assert_eq!(texts("aaaa\nbbbb\nb", 6), ["aaaa\n", "bbbb\nb"]);
+        // A space at exactly half the limit is too early to break at.
+        assert_eq!(texts("aaa bbbbbb", 6), ["aaa bb", "bbbb"]);
+    }
+
+    /// The pieces of one character stay together however the limit falls:
+    /// a carriage return and its line feed, a skin-toned emoji, a Hangul
+    /// syllable written as its letters.
+    #[test]
+    fn a_split_keeps_a_line_break_an_emoji_and_a_syllable_whole() {
+        let texts = |text: &str, limit: usize| -> Vec<String> {
+            split_formatted_text(&FormattedText::plain(text), limit)
+                .into_iter()
+                .map(|part| part.text)
+                .collect()
+        };
+        assert_eq!(texts("ab\r\ncd", 3), ["ab", "\r\nc", "d"]);
+        assert_eq!(
+            texts("ab\u{1F44D}\u{1F3FD}", 5),
+            ["ab", "\u{1F44D}\u{1F3FD}"]
+        );
+        assert_eq!(
+            texts("a\u{1100}\u{1161}\u{11A8}", 3),
+            ["a", "\u{1100}\u{1161}\u{11A8}"]
+        );
+        // After a line break any character may start the next part, even a
+        // combining mark.
+        assert_eq!(texts("ab\n\u{301}cd", 3), ["ab\n", "\u{301}cd"]);
     }
 
     /// A limit too small for one pair used to retreat to where it started

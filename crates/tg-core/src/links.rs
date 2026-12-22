@@ -588,10 +588,10 @@ fn entity(offset: i64, length: i64, kind: Value) -> Value {
     serde_json::json!({"offset": offset, "length": length, "type": kind})
 }
 
-/// Builds a `FormattedText` from text and entities; used by tests here and in
-/// `tg-summary`.
-#[doc(hidden)]
-pub fn formatted(text: &str, entities: Vec<Value>) -> FormattedText {
+/// Builds a `FormattedText` from text and entities, for the tests of the
+/// modules that read entities.
+#[cfg(test)]
+pub(crate) fn formatted(text: &str, entities: Vec<Value>) -> FormattedText {
     FormattedText {
         text: text.to_owned(),
         entities: Value::Array(entities),
@@ -819,6 +819,8 @@ mod tests {
         assert_eq!(link_host("https://WWW.Bank.example:8443/x"), "Bank.example");
         assert_eq!(link_host("https://bank.example./x"), "bank.example");
         assert_eq!(link_host("http://[::1]:8080/x"), "[::1]");
+        // What follows a colon is a port only when it is a number.
+        assert_eq!(link_host("https://bank.example:x/"), "bank.example:x");
         assert!(label_reveals_target(
             "bank.example",
             "https://bank.example:443/"
@@ -915,6 +917,180 @@ mod tests {
             TelegramLink::parse(&json!({"@type": "internalLinkTypeStickerSet"})),
             TelegramLink::Unsupported { .. }
         ));
+    }
+
+    /// Each destination this client opens, read with the fields TDLib's
+    /// schema gives it; one whose field naming the destination is empty
+    /// opens nothing rather than an empty bot, invoice or page.
+    #[test]
+    fn every_supported_link_needs_the_field_that_names_its_destination() {
+        let unsupported = |kind: &str| TelegramLink::Unsupported { kind: kind.into() };
+        for (link, expected) in [
+            (
+                json!({"@type": "internalLinkTypeInvoice", "invoice_name": "shop"}),
+                TelegramLink::Invoice {
+                    name: "shop".into(),
+                },
+            ),
+            (
+                json!({"@type": "internalLinkTypeInvoice", "invoice_name": ""}),
+                unsupported("internalLinkTypeInvoice"),
+            ),
+            (
+                json!({
+                    "@type": "internalLinkTypeWebApp",
+                    "bot_username": "shopbot",
+                    "web_app_short_name": "store",
+                    "start_parameter": "ref1",
+                }),
+                TelegramLink::WebApp {
+                    bot_username: "shopbot".into(),
+                    short_name: "store".into(),
+                    start_parameter: "ref1".into(),
+                },
+            ),
+            (
+                json!({"@type": "internalLinkTypeWebApp", "bot_username": "", "web_app_short_name": "store"}),
+                unsupported("internalLinkTypeWebApp"),
+            ),
+            (
+                json!({"@type": "internalLinkTypeWebApp", "bot_username": "shopbot", "web_app_short_name": ""}),
+                unsupported("internalLinkTypeWebApp"),
+            ),
+            (
+                json!({"@type": "internalLinkTypeMainWebApp", "bot_username": "shopbot", "start_parameter": "p"}),
+                TelegramLink::MainWebApp {
+                    bot_username: "shopbot".into(),
+                    start_parameter: "p".into(),
+                },
+            ),
+            (
+                json!({"@type": "internalLinkTypeMainWebApp", "bot_username": ""}),
+                unsupported("internalLinkTypeMainWebApp"),
+            ),
+            (
+                json!({
+                    "@type": "internalLinkTypeBotStart",
+                    "bot_username": "helpbot",
+                    "start_parameter": "go",
+                    "autostart": true,
+                }),
+                TelegramLink::BotStart {
+                    bot_username: "helpbot".into(),
+                    start_parameter: "go".into(),
+                    autostart: true,
+                },
+            ),
+            (
+                json!({"@type": "internalLinkTypeBotStart", "bot_username": "", "start_parameter": "go"}),
+                unsupported("internalLinkTypeBotStart"),
+            ),
+            (
+                json!({"@type": "internalLinkTypePremiumFeaturesPage", "referrer": ""}),
+                TelegramLink::PremiumFeatures,
+            ),
+            (
+                json!({
+                    "@type": "internalLinkTypeInstantView",
+                    "url": "https://t.me/iv?url=a",
+                    "fallback_url": "https://a.example/",
+                }),
+                TelegramLink::InstantView {
+                    url: "https://t.me/iv?url=a".into(),
+                    fallback_url: "https://a.example/".into(),
+                },
+            ),
+            (
+                json!({"@type": "internalLinkTypeInstantView", "url": "", "fallback_url": "https://a.example/"}),
+                unsupported("internalLinkTypeInstantView"),
+            ),
+        ] {
+            assert_eq!(TelegramLink::parse(&link), expected, "{link}");
+        }
+    }
+
+    /// Who decides on a join that was not granted at once, and whether an
+    /// invite asks for a paid subscription the person does not already hold.
+    #[test]
+    fn a_join_that_waits_or_is_declined_is_said_as_such() {
+        assert_eq!(
+            ChatJoin::parse(&json!({
+                "@type": "chatJoinResultGuardBotApprovalRequired",
+                "bot_user_id": 5,
+                "query_id": "7",
+            })),
+            ChatJoin::ApprovalRequired
+        );
+        assert_eq!(
+            ChatJoin::parse(&json!({"@type": "chatJoinResultDeclined"})),
+            ChatJoin::Declined
+        );
+        let subscribed = |can_reuse: bool| {
+            ChatInvite::parse(&json!({
+                "@type": "chatInviteLinkInfo",
+                "type": {"@type": "inviteLinkChatTypeSupergroup"},
+                "subscription_info": {
+                    "@type": "chatInviteLinkSubscriptionInfo",
+                    "can_reuse": can_reuse,
+                    "form_id": "1",
+                },
+            }))
+        };
+        assert!(subscribed(false).requires_subscription);
+        assert!(
+            !subscribed(true).requires_subscription,
+            "a subscription already paid for is reused, not asked for again"
+        );
+        assert_eq!(subscribed(true).kind, InviteChatKind::Group);
+    }
+
+    #[test]
+    fn a_mention_by_id_names_a_person_and_an_entity_without_a_place_is_dropped() {
+        let text = |entities: Value| FormattedText {
+            text: "Ada and Bob".into(),
+            entities,
+        };
+        let mention = |user_id: i64| {
+            json!([{
+                "offset": 0,
+                "length": 3,
+                "type": {"@type": "textEntityTypeMentionName", "user_id": user_id},
+            }])
+        };
+        assert_eq!(
+            message_links(&text(mention(42)))
+                .into_iter()
+                .map(|link| (link.label, link.action))
+                .collect::<Vec<_>>(),
+            [("Ada".to_owned(), LinkAction::MentionUser(42))]
+        );
+        assert!(message_links(&text(mention(0))).is_empty());
+        // An entity TDLib gave no offset is nowhere, not at the start.
+        assert!(message_links(&text(json!([{
+            "length": 3,
+            "type": {"@type": "textEntityTypeMention"},
+        }])))
+        .is_empty());
+    }
+
+    /// A Telegram link is opened as written when it carries its own scheme,
+    /// and over HTTPS when it has none.
+    #[test]
+    fn a_telegram_link_keeps_its_scheme_or_gains_https() {
+        for (written, opened) in [
+            ("tg://resolve?domain=example", "tg://resolve?domain=example"),
+            ("http://t.me/example", "http://t.me/example"),
+            ("HTTPS://t.me/example", "HTTPS://t.me/example"),
+            ("//t.me/example", "https://t.me/example"),
+            ("t.me/example", "https://t.me/example"),
+        ] {
+            assert_eq!(
+                normalized_telegram_link(written).as_deref(),
+                Some(opened),
+                "{written}"
+            );
+        }
+        assert_eq!(normalized_telegram_link("https://example.com/"), None);
     }
 
     /// TDLib answers `tg://user?id=` as an unknown deep link; the person is

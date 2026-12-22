@@ -105,6 +105,9 @@ media-save-choose = Choose where to save it
 media-location-not-writable = That location cannot be written to
 # $path is the whole path of the saved file.
 media-saved-as = Saved as { $path }
+# Said instead when the sandbox cannot learn the folder's real path; $name is
+# the saved file's name.
+media-saved-in-chosen-folder = Saved as { $name } in the folder you chose
 # $error is the system's own description of the failure.
 media-save-failed = Could not save the file: { $error }
 

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lingram Flatpak repository</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+pre { background: #f2f2f2; color: #111; padding: 0.75rem; overflow-x: auto; }
+@media (prefers-color-scheme: dark) { body { background: #1e1e1e; color: #eee; } pre { background: #333; color: #eee; } a { color: #9cf; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Lingram Flatpak repository</h1>
+<p>Lingram is a Telegram client for Linux built to be used entirely with a
+keyboard and the Orca screen reader. This page is its Flatpak repository.
+The newest version here is @VERSION@.</p>
+
+<h2>Install</h2>
+<p>Run this in a terminal. Flatpak asks you to confirm, and the first time
+it also installs the GNOME runtime from Flathub.</p>
+<pre><code>flatpak install --user @URL@/lingram.flatpakref</code></pre>
+<p>Then start Lingram from your application menu, or with:</p>
+<pre><code>flatpak run dev.lingram.Lingram</code></pre>
+
+<h2>Update</h2>
+<p>New versions arrive with your other Flatpak updates, or when you run:</p>
+<pre><code>flatpak update</code></pre>
+
+<h2>Remove</h2>
+<pre><code>flatpak uninstall --user dev.lingram.Lingram</code></pre>
+<p>Add <code>--delete-data</code> to remove your accounts and settings as well.</p>
+
+<h2>More</h2>
+<ul>
+<li><a href="https://github.com/whoknowsla/Lingram/blob/main/docs/user-guide/installation.md">Other ways to install Lingram</a>, including an install script and deb and rpm packages.</li>
+<li><a href="https://github.com/whoknowsla/Lingram/releases">Releases and what changed in each</a>.</li>
+<li><a href="dev.lingram.Lingram.gpg">The key this repository is signed with</a>.</li>
+</ul>
+</main>
+</body>
+</html>

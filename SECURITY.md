@@ -2,8 +2,10 @@
 
 ## Supported versions
 
-Lingram has not published a release yet. Security fixes are made on the
-`main` branch; once releases exist, fixes go into the latest release.
+Only the latest release is supported. Security fixes are made on the `main`
+branch and published in a new release, usually a patch release (for example
+1.0.1 after 1.0.0); `CHANGELOG.md` lists them under **Security**. Older
+releases do not receive fixes, so update to the latest one.
 
 ## Reporting a vulnerability
 

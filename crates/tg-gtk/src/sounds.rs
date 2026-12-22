@@ -295,6 +295,9 @@ mod tests {
         Cue::VoipFailed,
     ];
 
+    /// The pointer check pins the memoisation on purpose: a cue plays on
+    /// every message sent and received, and re-encoding its sound each time
+    /// was the cost the cache removed.
     #[test]
     fn each_cue_keeps_its_own_cached_uri() {
         for cue in ALL {

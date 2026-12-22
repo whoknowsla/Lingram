@@ -33,6 +33,19 @@ getrandom.workspace = true
 
 [features]
 # `private_files::Scratch`, the private scratch directory tests write into,
+# and `test_support`,
 # for other crates' tests. Enabled by their dev-dependency only; no build of
 # the client has it.
 test-support = []
+
+[dev-dependencies]
+# The crate's own test-support items (`test_support`, `private_files::Scratch`)
+# for its integration tests under tests/, which build against the library
+# without cfg(test).
+tg-core = { path = ".", features = ["test-support"] }
+# `TdHandle::refusing`, for tests of the reducer and of what a session does
+# when TDLib refuses a request.
+td-client = { path = "../td-client", features = ["test-support"] }
+# To build the HTTP responses a payment provider sends, so that reading
+# them is tested without a network. reqwest already depends on it.
+http = "1"

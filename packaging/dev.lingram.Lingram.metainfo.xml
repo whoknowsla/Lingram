@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Lingram's AppStream metadata: what software centres show before the
+     application is installed. The releases list is kept to the version and
+     its date by scripts/version.py, which adds a release on every bump. -->
+<component type="desktop-application">
+  <id>dev.lingram.Lingram</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Lingram</name>
+  <summary>Use Telegram with a keyboard and a screen reader</summary>
+  <summary xml:lang="tr">Telegram'ı klavye ve ekran okuyucuyla kullanın</summary>
+  <developer id="io.github.whoknowsla">
+    <name>whoknowsla</name>
+  </developer>
+  <description>
+    <p>
+      Lingram is a Telegram client built to be used entirely with a keyboard
+      and the Orca screen reader. Every control can be reached with the
+      keyboard, every control has a name Orca reads, and every change you
+      need to know about is spoken.
+    </p>
+    <p xml:lang="tr">
+      Lingram, tamamen klavyeyle ve Orca ekran okuyucusuyla kullanılmak üzere
+      yapılmış bir Telegram istemcisidir. Her denetime klavyeyle ulaşılabilir,
+      her denetimin Orca'nın okuduğu bir adı vardır ve bilmeniz gereken her
+      değişiklik seslendirilir.
+    </p>
+    <p>It offers:</p>
+    <p xml:lang="tr">Sundukları:</p>
+    <ul>
+      <li>Messages, replies, forwarding, reactions, polls and search</li>
+      <li xml:lang="tr">Mesajlar, yanıtlar, iletme, tepkiler, anketler ve arama</li>
+      <li>Groups, channels, forum topics and moderation</li>
+      <li xml:lang="tr">Gruplar, kanallar, forum konuları ve yönetim</li>
+      <li>Voice and video calls, with the verification emoji read out</li>
+      <li xml:lang="tr">Doğrulama emojileri okunan sesli ve görüntülü aramalar</li>
+      <li>Up to ten accounts signed in at once</li>
+      <li xml:lang="tr">Aynı anda en fazla on hesap</li>
+      <li>Every shortcut changeable, in English and Turkish</li>
+      <li xml:lang="tr">İngilizce ve Türkçe, kısayolların tümü değiştirilebilir</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.lingram.Lingram.desktop</launchable>
+  <provides>
+    <binary>lingram</binary>
+  </provides>
+  <url type="homepage">https://github.com/whoknowsla/lingram</url>
+  <url type="bugtracker">https://github.com/whoknowsla/lingram/issues</url>
+  <url type="vcs-browser">https://github.com/whoknowsla/lingram</url>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <categories>
+    <category>Network</category>
+    <category>InstantMessaging</category>
+    <category>Chat</category>
+  </categories>
+  <keywords>
+    <keyword>Telegram</keyword>
+    <keyword>accessibility</keyword>
+    <keyword>screen reader</keyword>
+    <keyword>Orca</keyword>
+  </keywords>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-audio">intense</content_attribute>
+    <content_attribute id="social-contacts">intense</content_attribute>
+    <content_attribute id="money-purchasing">intense</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="1.0.0" date="2026-11-23"/>
+  </releases>
+</component>

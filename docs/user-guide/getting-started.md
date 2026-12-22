@@ -7,8 +7,9 @@ Lingram keeps its data.
 
 ## Starting Lingram
 
-Start Lingram from your desktop's application launcher or from a terminal.
-The first time you run a copy you built yourself, start it from a terminal:
+Start Lingram from your desktop's application launcher, where it is called
+**Lingram**, or from a terminal with `lingram` (`flatpak run
+dev.lingram.Lingram` for the Flatpak). The first time you run a copy you built yourself, start it from a terminal:
 if it has no Telegram API credentials it explains this there and exits (see
 [Telegram API credentials for a copy you build yourself](installation.md#telegram-api-credentials-for-a-copy-you-build-yourself)).
 

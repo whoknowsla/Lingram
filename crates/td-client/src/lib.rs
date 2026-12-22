@@ -106,7 +106,14 @@ struct RuntimeInner {
     stopping: AtomicBool,
     responses: Mutex<HashMap<u64, Pending>>,
     sessions: Mutex<HashMap<i32, mpsc::UnboundedSender<Value>>>,
+    /// What answers in TDLib's place, for a [`TdHandle::scripted`] handle.
+    #[cfg(any(test, feature = "test-support"))]
+    script: OnceLock<Script>,
 }
+
+/// Answers a request the way TDLib would.
+#[cfg(any(test, feature = "test-support"))]
+type Script = Box<dyn Fn(&Value) -> Value + Send + Sync>;
 
 impl RuntimeInner {
     fn new() -> Self {
@@ -116,6 +123,8 @@ impl RuntimeInner {
             stopping: AtomicBool::new(false),
             responses: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            script: OnceLock::new(),
         }
     }
 
@@ -308,6 +317,34 @@ impl TdHandle {
         self.client_id
     }
 
+    /// A handle on which every request fails at once with
+    /// [`TdError::ClientClosed`], as after shutdown, and nothing reaches
+    /// TDLib: for tests of what a caller does when a request is refused.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn refusing() -> TdHandle {
+        let inner = RuntimeInner::new();
+        *inner.accepting.write().expect("accepting lock poisoned") = false;
+        TdHandle {
+            client_id: NO_CLIENT,
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// A handle whose plain requests are answered by `script`, given each
+    /// request and returning the object TDLib would, and nothing reaches
+    /// TDLib: for tests of an operation made of several requests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn scripted(script: impl Fn(&Value) -> Value + Send + Sync + 'static) -> TdHandle {
+        let inner = RuntimeInner::new();
+        let _ = inner.script.set(Box::new(script));
+        TdHandle {
+            client_id: NO_CLIENT,
+            inner: Arc::new(inner),
+        }
+    }
+
     /// Sends a raw JSON request and awaits the correlated response.
     /// The `@extra` field is managed here; callers must not set it.
     pub async fn send_raw(&self, mut request: Value) -> TdResult<Value> {
@@ -360,6 +397,13 @@ impl TdHandle {
     }
 
     fn send_plain(&self, request: &Value) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(script) = self.inner.script.get() {
+            let mut answer = script(request);
+            answer["@extra"] = request["@extra"].clone();
+            deliver(&self.inner, answer);
+            return;
+        }
         let payload = CString::new(serde_json::to_vec(request).expect("serializable request"))
             .expect("TDLib JSON contains no NUL bytes");
         // SAFETY: a NUL-terminated JSON object, alive for the whole call, to
@@ -711,8 +755,20 @@ mod tests {
         assert_eq!(log_stream()["@type"], "logStreamEmpty");
         assert_eq!(verbosity(), 0);
 
-        let directory = std::env::temp_dir().join(format!("td-client-log-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("log directory");
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let scratch = RemoveOnDrop(
+            std::env::temp_dir().join(format!("td-client-log-{}-{nanos}", std::process::id())),
+        );
+        let directory = &scratch.0;
+        std::fs::create_dir_all(directory).expect("log directory");
         init_logging(directory.join("tdlib.log").to_str().expect("UTF-8"), 1);
         assert_eq!(log_stream()["@type"], "logStreamFile");
         assert_eq!(verbosity(), 1);
@@ -730,8 +786,6 @@ mod tests {
         init_logging(directory.join("tdlib.log").to_str().expect("UTF-8"), -1);
         assert_eq!(log_stream()["@type"], "logStreamEmpty");
         assert_eq!(verbosity(), 0);
-
-        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -763,6 +817,47 @@ mod tests {
         assert!(err.is_not_found());
     }
 
+    /// Only TDLib's 404 means "not found": a caller that treats any other
+    /// refusal as absence would hide the real error.
+    #[test]
+    fn only_a_404_is_not_found() {
+        let refusal = |code| TdError::Api {
+            code,
+            message: "refused".into(),
+        };
+        assert!(refusal(404).is_not_found());
+        assert!(!refusal(400).is_not_found());
+        assert!(!refusal(406).is_not_found());
+        assert!(!TdError::ClientClosed.is_not_found());
+    }
+
+    /// Every string a secret request holds, however deeply nested, is
+    /// overwritten before the request is dropped; only the field names,
+    /// which are compile-time constants, are left.
+    #[test]
+    fn every_string_in_a_secret_request_is_wiped() {
+        let mut request = json!({
+            "@type": "sendPaymentForm",
+            "credentials": {
+                "@type": "inputCredentialsNew",
+                "data": "{\"number\":\"4242424242424242\"}",
+                "allow_save": false,
+            },
+            "codes": ["123456", {"recovery": "hunter2"}],
+            "order_info_id": 7,
+        });
+        zeroize_strings(&mut request);
+        assert_eq!(
+            request,
+            json!({
+                "@type": "",
+                "credentials": {"@type": "", "data": "", "allow_save": false},
+                "codes": ["", {"recovery": ""}],
+                "order_info_id": 7,
+            })
+        );
+    }
+
     /// A runtime with no receive thread, so nothing here reaches TDLib.
     fn detached_runtime() -> TdRuntime {
         TdRuntime {
@@ -781,6 +876,105 @@ mod tests {
             },
         );
         rx
+    }
+
+    /// Records every field of every event and span, as text.
+    struct Recorded(Arc<Mutex<Vec<String>>>);
+
+    struct Fields<'a>(&'a mut Vec<String>);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Recorded {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            attributes.record(&mut Fields(&mut self.0.lock().unwrap()));
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            values.record(&mut Fields(&mut self.0.lock().unwrap()));
+        }
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Fields(&mut self.0.lock().unwrap()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Only a request's `@type` is logged, never what it carries: a
+    /// password, a phone number or a message text in a trace line is in the
+    /// hands of anyone who runs with `RUST_LOG=trace`. Every path that logs
+    /// is driven with a marker in its payload: a refused request of each
+    /// kind, a request put on the wire, a detached request's error, a
+    /// message nobody can route and an update for a client already gone.
+    #[test]
+    fn no_log_line_carries_what_a_request_or_an_answer_holds() {
+        const MARKER: &str = "s3cr3t-payload-marker";
+        let carrying = || json!({"@type": "checkAuthenticationPassword", "password": MARKER});
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let drive = || {
+            let refusing = TdHandle::refusing();
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a test executor");
+            assert!(executor.block_on(refusing.send_raw(carrying())).is_err());
+            assert!(executor.block_on(refusing.send_secret(carrying())).is_err());
+            refusing.send_detached(carrying());
+
+            let runtime = detached_runtime();
+            let handle = TdHandle {
+                client_id: 1,
+                inner: Arc::clone(&runtime.inner),
+            };
+            let mut request = carrying();
+            handle.dispatch(
+                &mut request,
+                Reply::Detached("checkAuthenticationPassword".into()),
+                |_| {},
+            );
+            let extra = request["@extra"].as_u64().expect("stamped");
+            deliver(
+                &runtime.inner,
+                json!({"@type": "error", "code": 400, "message": "PASSWORD_HASH_INVALID",
+                       "@extra": extra, "@client_id": 1, "echo": MARKER}),
+            );
+            deliver(
+                &runtime.inner,
+                json!({"@type": "updateNewMessage", "message": {"text": MARKER}}),
+            );
+            deliver(
+                &runtime.inner,
+                json!({"@type": "updateNewMessage", "@client_id": 99, "message": {"text": MARKER}}),
+            );
+        };
+        tracing::subscriber::with_default(Recorded(Arc::clone(&lines)), || {
+            // Whether a log line reaches a subscriber is decided once per
+            // line of code, for every thread: another test that first logs
+            // the same line while this subscriber is being installed leaves
+            // it skipped here. So every line is reached once, the decision
+            // is taken again with this subscriber in place, and only the
+            // second pass is read.
+            drive();
+            tracing::callsite::rebuild_interest_cache();
+            lines.lock().unwrap().clear();
+            drive();
+        });
+        let lines = lines.lock().unwrap();
+        // Each path logged something, and named the request or object.
+        let mentioning = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+        assert!(mentioning("checkAuthenticationPassword") >= 5, "{lines:#?}");
+        assert!(mentioning("PASSWORD_HASH_INVALID") >= 1, "{lines:#?}");
+        assert!(mentioning("updateNewMessage") >= 1, "{lines:#?}");
+        assert!(mentioning("client_id=99") >= 1, "{lines:#?}");
+        let leaked: Vec<&String> = lines.iter().filter(|line| line.contains(MARKER)).collect();
+        assert!(leaked.is_empty(), "{leaked:#?}");
     }
 
     #[test]
@@ -844,6 +1038,40 @@ mod tests {
         // The request it will never answer resolves now, not at shutdown.
         assert!(matches!(orphaned.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(unrelated.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// Any other authorization state is an ordinary update: the client
+    /// stays registered and keeps its waiting requests.
+    #[test]
+    fn only_the_closed_state_forgets_a_client() {
+        let runtime = detached_runtime();
+        let (route_tx, mut updates) = mpsc::unbounded_channel();
+        runtime.inner.sessions.lock().unwrap().insert(7, route_tx);
+        let mut waiting_request = waiting(&runtime, 1, 7);
+
+        deliver(
+            &runtime.inner,
+            json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateReady"},
+                "@client_id": 7,
+            }),
+        );
+        deliver(
+            &runtime.inner,
+            json!({"@type": "updateOption", "name": "version", "@client_id": 7}),
+        );
+
+        assert_eq!(
+            updates.try_recv().unwrap()["@type"],
+            "updateAuthorizationState"
+        );
+        assert_eq!(updates.try_recv().unwrap()["@type"], "updateOption");
+        assert!(matches!(
+            waiting_request.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(runtime.inner.sessions.lock().unwrap().contains_key(&7));
     }
 
     #[test]

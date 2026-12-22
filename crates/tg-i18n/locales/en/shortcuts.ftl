@@ -229,6 +229,8 @@ shortcuts-comments-hint-key = Press { $chord } to open this post's comments. Men
 # the time, so it starts in lower case.
 shortcuts-failed-send = not sent, retry it from the message menu
 shortcuts-failed-send-key = not sent, press { $chord } to retry
+# For a message Telegram will not take again as it is, which has no retry.
+shortcuts-failed-send-no-retry = not sent
 # Said when Escape leaves a call's window for the main window.
 shortcuts-call-still-running = Lingram. The call is still running in its own window; Alt Tab returns to it
 shortcuts-call-still-running-key = Lingram. The call is still running in its own window; Alt Tab or { $chord } returns to it

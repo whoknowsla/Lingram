@@ -1,12 +1,13 @@
 //! History paging, message properties, reactions and read tracking.
 
 use super::*;
+use crate::permissions::discussion_opens;
 
 impl Session {
     /// Resolves the discussion attached to a channel post. TDLib places a
     /// channel thread in the linked supergroup, so subscribe before the
     /// request and wait until the reducer has made that returned chat usable.
-    pub async fn message_thread(
+    async fn message_thread(
         &self,
         source_chat_id: ChatId,
         source_message_id: MessageId,
@@ -30,6 +31,62 @@ impl Session {
             }
         }
         Ok(info)
+    }
+
+    /// The comments of a channel post, or `None` where opening them would
+    /// show nothing the user can read and nowhere to write.
+    ///
+    /// Three questions, each asked only when the one before leaves it open.
+    /// TDLib says whether the post has a thread it can show at all
+    /// (`messageProperties.can_get_message_thread`). The thread names the
+    /// discussion group, whose rules say whether the user can write there or
+    /// join it. And where neither is possible, the thread is asked for a
+    /// first page: comments that can be read are still worth opening
+    /// (`permissions::discussion_opens`).
+    pub async fn comments_to_open(
+        &self,
+        source_chat_id: ChatId,
+        source_message_id: MessageId,
+    ) -> TdResult<Option<MessageThreadInfo>> {
+        let properties = self
+            .get_message_properties(source_chat_id, source_message_id)
+            .await?;
+        if !properties.can_get_message_thread {
+            return Ok(None);
+        }
+        let info = self
+            .message_thread(source_chat_id, source_message_id)
+            .await?;
+        let rights = self.store.discussion_send_rights(info.chat_id);
+        let join = self.store.discussion_join(info.chat_id);
+        let opens = discussion_opens(rights, join, false)
+            || discussion_opens(rights, join, self.thread_has_messages(&info).await?);
+        Ok(opens.then_some(info))
+    }
+
+    /// Whether a message thread has anything in it to read. Asked the way
+    /// opening it would ask, with the same loader: an empty first answer is
+    /// not believed while the thread names a newest message, and the reply
+    /// count is not trusted, since it can outlive the comments it counted.
+    async fn thread_has_messages(&self, info: &MessageThreadInfo) -> TdResult<bool> {
+        let topic = MessageTopic::Thread(info.message_thread_id);
+        let newest = info
+            .reply_info
+            .as_ref()
+            .map(|reply_info| reply_info.last_message_id)
+            .filter(|id| *id != 0);
+        let mut loader = HistoryLoader::new();
+        let mut request = loader.begin_initial(0, newest);
+        while let Some(asked) = request {
+            let page = self
+                .fetch_history(info.chat_id, Some(topic), &asked)
+                .await?;
+            if !page.is_empty() {
+                return Ok(true);
+            }
+            request = loader.apply_initial(&asked, page);
+        }
+        Ok(false)
     }
 
     /// Executes one scoped `HistoryRequest` from the loader. Returns messages
@@ -299,6 +356,143 @@ fn custom_emoji_labels_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A discussion group as the store holds it, and what TDLib answers about
+    /// the comments of one post in it.
+    struct Comments {
+        thread_available: bool,
+        group_lets_members_write: bool,
+        members_only: bool,
+        reply_count: i64,
+        history: Value,
+    }
+
+    impl Default for Comments {
+        /// A public group nobody may write in, under a post with no comments.
+        fn default() -> Self {
+            Comments {
+                thread_available: true,
+                group_lets_members_write: false,
+                members_only: false,
+                reply_count: 0,
+                history: json!({"@type": "messages", "messages": []}),
+            }
+        }
+    }
+
+    impl Comments {
+        const GROUP: ChatId = -1009;
+
+        /// Asks for the comments; the answer, and the requests it took.
+        fn open(self) -> (TdResult<Option<MessageThreadInfo>>, Vec<String>) {
+            let (store, writer) = StoreWriter::for_test();
+            writer.upsert_chat(Chat::parse(&json!({
+                "id": Self::GROUP,
+                "title": "Discussion",
+                "type": {"@type": "chatTypeSupergroup", "supergroup_id": 9, "is_channel": false},
+                "permissions": {"can_send_basic_messages": self.group_lets_members_write},
+            })));
+            writer.upsert_supergroup(Supergroup::parse(&json!({
+                "id": 9,
+                "status": {"@type": "chatMemberStatusLeft"},
+                "join_to_send_messages": self.members_only,
+            })));
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let handle = TdHandle::scripted({
+                let asked = Arc::clone(&asked);
+                move |request| {
+                    let kind = request["@type"].as_str().unwrap_or_default().to_owned();
+                    asked.lock_unpoisoned().push(kind.clone());
+                    match kind.as_str() {
+                        "getMessageProperties" => json!({
+                            "@type": "messageProperties",
+                            "can_get_message_thread": self.thread_available,
+                        }),
+                        "getMessageThread" => json!({
+                            "@type": "messageThreadInfo",
+                            "chat_id": Self::GROUP,
+                            "message_thread_id": 90,
+                            "reply_info": {
+                                "@type": "messageReplyInfo",
+                                "reply_count": self.reply_count,
+                                "last_message_id": if self.reply_count > 0 { 95 } else { 0 },
+                            },
+                            "messages": [],
+                        }),
+                        "getMessageThreadHistory" => self.history.clone(),
+                        _ => json!({"@type": "error", "code": 400, "message": "unexpected"}),
+                    }
+                }
+            });
+            let session = Session::over(handle, store);
+            let answer = runtime().block_on(session.comments_to_open(-1001, 5));
+            let asked = asked.lock_unpoisoned().clone();
+            (answer, asked)
+        }
+    }
+
+    fn opened(comments: Comments) -> bool {
+        comments.open().0.expect("an answer").is_some()
+    }
+
+    /// TDLib reports a thread for a post nobody has commented on, in a group
+    /// that lets this user write nothing. Opened, it was an empty
+    /// conversation with nothing in it to read and nowhere to write.
+    #[test]
+    fn comments_that_cannot_be_read_or_written_do_not_open() {
+        assert!(!opened(Comments::default()));
+        // The count can outlive the comments it counted.
+        assert!(!opened(Comments {
+            reply_count: 3,
+            ..Comments::default()
+        }));
+        let (answer, asked) = Comments {
+            thread_available: false,
+            group_lets_members_write: true,
+            ..Comments::default()
+        }
+        .open();
+        assert!(answer.expect("an answer").is_none());
+        assert_eq!(asked, ["getMessageProperties"]);
+    }
+
+    /// A history the server refuses is a failure to report, with nothing
+    /// opened over it.
+    #[test]
+    fn comments_that_cannot_be_asked_for_are_a_failure() {
+        let (answer, _) = Comments {
+            reply_count: 3,
+            history: json!({"@type": "error", "code": 400, "message": "Can't access the chat"}),
+            ..Comments::default()
+        }
+        .open();
+        assert!(answer.is_err());
+    }
+
+    #[test]
+    fn comments_open_to_be_read_to_be_written_or_to_be_joined() {
+        let comment = json!({"@type": "message", "id": 95, "chat_id": Comments::GROUP});
+        assert!(opened(Comments {
+            reply_count: 1,
+            history: json!({"@type": "messages", "messages": [comment]}),
+            ..Comments::default()
+        }));
+        assert!(opened(Comments {
+            members_only: true,
+            ..Comments::default()
+        }));
+        let (answer, asked) = Comments {
+            group_lets_members_write: true,
+            ..Comments::default()
+        }
+        .open();
+        assert_eq!(
+            answer.expect("an answer").map(|info| info.chat_id),
+            Some(Comments::GROUP)
+        );
+        // Where the user can write, opening needs no look at the history.
+        assert_eq!(asked, ["getMessageProperties", "getMessageThread"]);
+    }
 
     #[test]
     fn only_a_message_is_taken_as_the_answer_to_get_message() {

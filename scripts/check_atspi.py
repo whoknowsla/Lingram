@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Launch the deterministic Lingram fixture and assert its AT-SPI tree."""
+"""Launch the deterministic Lingram fixture and assert its AT-SPI tree.
+
+    check_atspi.py /path/to/lingram
+    check_atspi.py --flatpak dev.lingram.Lingram
+
+The second form runs the installed Flatpak instead of a binary, so the
+release can check the tree Orca sees through Flatpak's accessibility bus.
+"""
 
 from __future__ import annotations
 
@@ -338,6 +345,7 @@ def assert_tree(root) -> None:
         "Pause audio",
         "Audio position",
         "Playback speed",
+        "Auto-delete messages",
         "Open in your media player",
         "Attach",
         "Emoji picker",
@@ -360,31 +368,7 @@ def assert_tree(root) -> None:
     # decorative visual label leaked out of Presentation and Orca will repeat.
     # The two chat rows are named by the real narration (`chat_row_label`),
     # measured from a fixed local noon, so they read the same everywhere.
-    row_names = [
-        "Alice, Online, 2 new messages, Hello from the accessibility fixture, at 11:50",
-        "Group, Study Group, Marked unread, Notifications muted, From Grace: See you at six, at 11:50",
-        "Alice, 10:15, This is a short message",
-        "You, 10:16, A long message can be opened in the read-only message text dialog",
-        "News Channel, 10:17, Release notes, Leave a comment",
-        "Ada Byron, Online",
-        "Grace, Last seen within a week",
-        "Phone number. My contacts",
-        "Last seen and online. Nobody",
-        "General, 4 shortcuts",
-        "Message history, 11 shortcuts",
-        "Reply: R",
-        "Copy text: Control C",
-        "Account. Your name, username, bio and phone number",
-        "Appearance. Theme, message text size, and where conversations open",
-    ]
-    duplicates = {name: len(by_name.get(name, [])) for name in row_names}
-    if any(count != 1 for count in duplicates.values()):
-        raise AssertionError(f"row narrations are not single nodes: {duplicates}")
-
-    # The look added to rows — avatars, icon tiles, badges, bubbles — is
-    # decoration inside a row that already carries its whole narration. None
-    # of it may surface as a node under the row: not a label repeating the
-    # text, not an image, not an empty panel for Orca's flat review to land on.
+    # The rows the look decorates: avatars, icon tiles, badges, bubbles.
     decorated_rows = [
         "Alice, Online, 2 new messages, Hello from the accessibility fixture, at 11:50",
         "Group, Study Group, Marked unread, Notifications muted, From Grace: See you at six, at 11:50",
@@ -398,6 +382,29 @@ def assert_tree(root) -> None:
         "Account. Your name, username, bio and phone number",
         "Appearance. Theme, message text size, and where conversations open",
     ]
+    # The shortcut rows carry no decoration, but are single nodes too.
+    row_names = decorated_rows + [
+        "General, 4 shortcuts",
+        "Message history, 11 shortcuts",
+        "Reply: R",
+        "Copy text: Control C",
+    ]
+    counts = {name: len(by_name.get(name, [])) for name in row_names}
+    # No node at all is a changed narration (the fixture's wording, or the
+    # fixture itself), not a leak: say which it is.
+    absent = [name for name, count in counts.items() if count == 0]
+    if absent:
+        raise AssertionError(
+            f"no row is named {absent}; if a narration changed on purpose, update this list"
+        )
+    repeated = {name: count for name, count in counts.items() if count > 1}
+    if repeated:
+        raise AssertionError(f"row narrations are not single nodes: {repeated}")
+
+    # The look added to rows is decoration inside a row that already carries
+    # its whole narration. None of it may surface as a node under the row:
+    # not a label repeating the text, not an image, not an empty panel for
+    # Orca's flat review to land on.
     leaky = {}
     for name in decorated_rows:
         leaked = [child.get_role_name() for child in children(by_name[name][0])]
@@ -454,6 +461,27 @@ def assert_tree(root) -> None:
     if not any("valid card number" in status_text(node) for node in statuses):
         raise AssertionError("card validation problem is not exposed as a live status")
 
+    # The field in the message box's place where a chat cannot be written in:
+    # a text field named like the box, holding the reason, that Orca reads as
+    # read only (`AXUtilitiesState.is_read_only`: the state itself, or a text
+    # that is not editable). The fixture's writable box carries the same name.
+    refusals = [
+        node
+        for node in by_name["Message"]
+        if text_contents(node) == "Only admins can post in this channel"
+    ]
+    if len(refusals) != 1:
+        raise AssertionError(
+            f"the reason a chat cannot be written in is not one field: {len(refusals)}"
+        )
+    refusal = refusals[0]
+    if refusal.get_role_name() not in ("text", "entry"):
+        raise AssertionError(f"that reason is a {refusal.get_role_name()!r}, not a text field")
+    if not state(refusal, Atspi.StateType.FOCUSABLE):
+        raise AssertionError("the reason a chat cannot be written in is not a tab stop")
+    if state(refusal, Atspi.StateType.EDITABLE):
+        raise AssertionError("the reason a chat cannot be written in can be typed over")
+
     for name in ("Chat list", "Message history", "Poll answers", "Shortcut categories"):
         description = by_name[name][0].get_description() or ""
         if "Tab" not in description:
@@ -489,10 +517,6 @@ def assert_tree(root) -> None:
     if not speed_controls:
         raise AssertionError("media playback speed is not exposed as a combo box")
 
-    for name in ("Auto-delete messages", "Playback speed"):
-        if not by_name.get(name):
-            raise AssertionError(f"{name} chooser is missing its accessible name")
-
     # Settings > Language: a real combo box named by its persistent label,
     # not by the language it happens to show, saying when a change applies.
     language = [
@@ -506,28 +530,56 @@ def assert_tree(root) -> None:
     print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: check_atspi.py /path/to/lingram", file=sys.stderr)
-        return 2
-    binary = Path(sys.argv[1]).resolve()
-    if not binary.is_file():
-        raise FileNotFoundError(binary)
+def fixture_command(arguments: list[str], settings: dict[str, str]) -> list[str] | None:
+    """The command that starts the fixture, or None for a usage error.
 
-    wait_for_display()
+    A binary inherits `settings` through the environment. `flatpak run`
+    passes on only what it is told with `--env`, so there they are spelled
+    out.
+    """
+    if len(arguments) == 1 and not arguments[0].startswith("-"):
+        binary = Path(arguments[0]).resolve()
+        if not binary.is_file():
+            raise FileNotFoundError(binary)
+        return [str(binary)]
+    if len(arguments) == 2 and arguments[0] == "--flatpak" and arguments[1]:
+        return [
+            "flatpak",
+            "run",
+            *(f"--env={name}={value}" for name, value in sorted(settings.items())),
+            arguments[1],
+        ]
+    return None
+
+
+def main() -> int:
     env = os.environ.copy()
-    env["GTK_A11Y"] = "atspi"
-    env["LINGRAM_ATSPI_FIXTURE"] = "1"
     # Blank counts as unset: the fixture would take an empty value as no
     # choice and follow the system locale.
     language = env.get("LINGRAM_LANGUAGE", "").strip() or "en"
-    env["LINGRAM_LANGUAGE"] = language
+    settings = {
+        "GTK_A11Y": "atspi",
+        "LINGRAM_ATSPI_FIXTURE": "1",
+        "LINGRAM_LANGUAGE": language,
+    }
+    command = fixture_command(sys.argv[1:], settings)
+    if command is None:
+        print(
+            "usage: check_atspi.py /path/to/lingram\n"
+            "       check_atspi.py --flatpak APP_ID",
+            file=sys.stderr,
+        )
+        return 2
+    flatpak_app = sys.argv[2] if command[0] == "flatpak" else None
+
+    wait_for_display()
+    env.update(settings)
     # A file, not a pipe: nothing reads a pipe until the fixture exits, and a
     # fixture that logs more than the pipe holds would block in the write,
     # main loop and AT-SPI replies with it, while the walk waited on it.
     with tempfile.TemporaryFile(mode="w+") as log:
         fixture = subprocess.Popen(
-            [str(binary)],
+            command,
             stdout=subprocess.DEVNULL,
             stderr=log,
             env=env,
@@ -550,6 +602,16 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 fixture.kill()
                 fixture.wait()
+            # `flatpak run` is a launcher: the application lives in its own
+            # sandbox, and is stopped there too, so that the next language's
+            # run starts a fresh instance instead of activating this one.
+            if flatpak_app is not None:
+                subprocess.run(
+                    ["flatpak", "kill", flatpak_app],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             # The terminate above is what ends a fixture, so its own status
             # says little; a failed check is what makes its log worth reading.
             if not passed or fixture.returncode not in (0, -15):

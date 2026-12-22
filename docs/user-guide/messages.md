@@ -33,7 +33,9 @@ come in this order, and a part that does not apply is left out:
 6. "Pinned", if the message is pinned;
 7. "Edited", if it has been edited;
 8. the state and time: "Sending…", "Not sent, retry available" (or
-   "Not sent" with the reason), or "sent" or "received" with the time;
+   "Not sent" with the reason), or "sent" or "received" with the time. A
+   message Telegram will not take again as it is is read as just "Not sent",
+   with the reason if there is one;
 9. for your own messages, "Seen" once it has been read, and "Not seen" until
    then. Channel posts have no such part.
 
@@ -323,6 +325,9 @@ A message that failed to send is read with "Not sent" and the reason. Press
 `F5` on it, or choose **Try sending again** in its menu, to send it again.
 Lingram says **Resending message**.
 
+Telegram says when a send cannot be tried again as it is. Such a message is
+read without "retry available", and its menu has no **Try sending again**.
+
 ## Selecting several messages
 
 Selection mode lets you forward, copy, delete or report several messages at
@@ -400,8 +405,11 @@ you to the channel post.
 - If you must join the channel's discussion group before you can comment, a
   **Join discussion** or **Request to join discussion** button takes the place
   of the message box.
-- If the post does not accept comments, Lingram says
-  **Comments are not allowed on this post**.
+- If you may read the comments but not write any, a read-only **Comment**
+  field takes the place of the message box and says why.
+- If the post does not accept comments, or has none yet and you may not write
+  one, Lingram says **Comments are not allowed on this post** and you stay on
+  the post.
 
 ## Mentions and bot commands
 

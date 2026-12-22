@@ -2,7 +2,8 @@
 //!
 //! A read-only channel must not present a message box at all: an edit field
 //! that silently refuses everything typed into it is worse than no field,
-//! and a screen-reader user has no visual cue that it is inert.
+//! and a screen-reader user has no visual cue that it is inert. What stands
+//! in its place is a read-only field whose text is the reason.
 //!
 //! The rule: the chat-wide permissions apply to ordinary members, an
 //! administrator of a *broadcast channel* needs the explicit post right, and
@@ -209,6 +210,32 @@ pub fn discussion_join(
     } else {
         DiscussionJoin::Join
     })
+}
+
+/// Whether a channel post's comments are worth opening: they can be written
+/// in, or joined and then written in, or at least read. TDLib's
+/// `can_get_message_thread` answers none of that — it is also true of a
+/// discussion with no comments in a group that lets this user write none,
+/// and opening that one shows an empty conversation with nothing to do in it.
+pub fn discussion_opens(
+    rights: SendRights,
+    join: Option<DiscussionJoin>,
+    has_comments: bool,
+) -> bool {
+    rights.text || join.is_some() || has_comments
+}
+
+/// Whether to speak the reason a chat has no message box.
+///
+/// Not while the chat is `opening`: the reason stands where the
+/// message box would, and is read by whoever goes there to write. Spoken on
+/// every entry it only talks over the message being read. In a chat already
+/// open, the message box going away — or the reason changing — is something
+/// nothing else on screen would tell.
+pub fn restriction_is_news(opening: bool, previous: SendRights, now: SendRights) -> bool {
+    !opening
+        && now.restriction.is_some()
+        && (previous.text || previous.restriction != now.restriction)
 }
 
 /// What the attach menu may offer in this chat.
@@ -626,6 +653,140 @@ mod tests {
         );
     }
 
+    /// Only a basic group shuts out a creator who left: TDLib refuses a
+    /// basic group to anyone who left it, while a supergroup's creator
+    /// keeps writing there and setting its timer.
+    #[test]
+    fn a_creator_who_left_a_supergroup_still_writes_there() {
+        let gone = ChatMemberStatus::Creator {
+            is_anonymous: false,
+            is_member: false,
+        };
+        assert!(send_rights(&GROUP, ChatPermissions::NONE, Some(gone)).text);
+        let timer = |kind: &ChatKind| {
+            can_change_auto_delete(kind, ChatPermissions::ALL, Some(gone), OneToOne::default())
+        };
+        assert!(timer(&GROUP));
+        assert!(!timer(&ChatKind::BasicGroup));
+    }
+
+    /// A group's administrator without the right to change its info sets
+    /// the timer only where the group lets every member do so.
+    #[test]
+    fn an_administrator_without_the_info_right_follows_the_group() {
+        let admin = Some(ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        }));
+        let locked = ChatPermissions {
+            can_change_info: false,
+            ..ChatPermissions::ALL
+        };
+        assert!(!can_change_auto_delete(
+            &GROUP,
+            locked,
+            admin,
+            OneToOne::default()
+        ));
+        assert!(can_change_auto_delete(
+            &GROUP,
+            ChatPermissions::ALL,
+            admin,
+            OneToOne::default()
+        ));
+        assert!(!can_change_auto_delete(
+            &CHANNEL,
+            ChatPermissions::ALL,
+            admin,
+            OneToOne::default()
+        ));
+    }
+
+    /// The join button replaces the composer only for someone outside a
+    /// discussion that asks them to join before writing.
+    #[test]
+    fn only_an_outsider_asked_to_join_is_offered_the_join() {
+        assert_eq!(discussion_join(ChatMemberStatus::Member, true, false), None);
+        assert_eq!(discussion_join(ChatMemberStatus::Left, false, false), None);
+    }
+
+    #[test]
+    fn any_single_attachment_kind_is_reason_enough_for_the_button() {
+        assert!(!AttachRights::default().any());
+        for rights in [
+            AttachRights {
+                photo: true,
+                ..AttachRights::default()
+            },
+            AttachRights {
+                document: true,
+                ..AttachRights::default()
+            },
+            AttachRights {
+                poll: true,
+                ..AttachRights::default()
+            },
+            AttachRights {
+                contact: true,
+                ..AttachRights::default()
+            },
+        ] {
+            assert!(rights.any(), "{rights:?}");
+        }
+    }
+
+    /// Opening a chat that cannot be written in says nothing about it: the
+    /// field in the message box's place is there to be read. A box that goes
+    /// while the chat is open is spoken, because nothing else would tell.
+    #[test]
+    fn a_restriction_is_spoken_only_when_it_arrives_in_an_open_chat() {
+        let refused = |restriction| SendRights {
+            text: false,
+            voice: false,
+            restriction: Some(restriction),
+        };
+        let writable = SendRights::default();
+        let channel = refused(SendRestriction::ChannelReadOnly);
+        let muted = refused(SendRestriction::GroupMuted);
+
+        for previous in [writable, channel, muted] {
+            for now in [writable, channel, muted] {
+                assert!(
+                    !restriction_is_news(true, previous, now),
+                    "{previous:?} {now:?}"
+                );
+            }
+        }
+        assert!(restriction_is_news(false, writable, muted));
+        assert!(restriction_is_news(false, channel, muted));
+        // Every chat update recomputes the rights; only a change is news.
+        assert!(!restriction_is_news(false, muted, muted));
+        assert!(!restriction_is_news(false, muted, writable));
+    }
+
+    /// Comments that can be neither read nor written are not opened: there
+    /// would be nothing in them but the way back out.
+    #[test]
+    fn comments_open_only_where_there_is_something_to_do_in_them() {
+        let writable = SendRights::default();
+        let refused = SendRights {
+            text: false,
+            voice: false,
+            restriction: Some(SendRestriction::GroupMuted),
+        };
+        assert!(!discussion_opens(refused, None, false));
+        // Reading is enough, and so is being able to join and then write.
+        assert!(discussion_opens(refused, None, true));
+        assert!(discussion_opens(refused, Some(DiscussionJoin::Join), false));
+        assert!(discussion_opens(
+            refused,
+            Some(DiscussionJoin::Request),
+            false
+        ));
+        // An empty discussion is where the first comment is written.
+        assert!(discussion_opens(writable, None, false));
+    }
+
     /// Restricted and then gone is not a member: no composer, and a
     /// discussion's comment exception treats them as it treats anyone who
     /// left.
@@ -653,6 +814,15 @@ mod tests {
         let rights = send_rights(&private(), ChatPermissions::default(), None);
         assert!(rights.text && rights.voice);
         assert_eq!(rights.restriction, None);
+        // A person who takes no voice messages: their privacy setting
+        // arrives as the chat's voice-note permission.
+        let no_voice = ChatPermissions {
+            can_send_voice_notes: false,
+            ..ChatPermissions::default()
+        };
+        let rights = send_rights(&private(), no_voice, None);
+        assert!(rights.text);
+        assert!(!rights.voice);
     }
 
     #[test]
@@ -707,6 +877,33 @@ mod tests {
             })),
         );
         assert!(allowed.text && allowed.voice);
+    }
+
+    /// A creator or administrator attaches in a group whose permissions
+    /// take attaching away from members; a member there cannot.
+    #[test]
+    fn a_group_administrator_attaches_despite_group_permissions() {
+        let only_text = ChatPermissions {
+            can_send_basic_messages: true,
+            ..ChatPermissions::NONE
+        };
+        for status in [
+            ChatMemberStatus::administrator(ChatAdministratorRights::default()),
+            ChatMemberStatus::Creator {
+                is_anonymous: false,
+                is_member: true,
+            },
+        ] {
+            let rights = attach_rights(&GROUP, only_text, Some(status), PrivatePeer::default());
+            assert!(rights.photo && rights.document && rights.poll, "{status:?}");
+        }
+        let member = attach_rights(
+            &GROUP,
+            only_text,
+            Some(ChatMemberStatus::Member),
+            PrivatePeer::default(),
+        );
+        assert!(!member.photo && !member.document && !member.poll);
     }
 
     /// In a group the same administrator may write regardless of what the

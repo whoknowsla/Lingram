@@ -422,34 +422,6 @@ async fn erase(database_directory: &Path) {
 mod tests {
     use super::*;
 
-    /// Polls a future to completion on a plain thread. Deliberately not a
-    /// Tokio runtime: this is what `glib::spawn_future_local` is, and what
-    /// every caller on the GTK main thread hands these futures to.
-    fn block_on<F: Future>(future: F) -> F::Output {
-        use std::sync::Arc;
-        use std::task::{Context, Poll, Wake, Waker};
-
-        struct Unpark(std::thread::Thread);
-        impl Wake for Unpark {
-            fn wake(self: Arc<Self>) {
-                self.0.unpark();
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-
-        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        let mut context = Context::from_waker(&waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            match future.as_mut().poll(&mut context) {
-                Poll::Ready(value) => return value,
-                Poll::Pending => std::thread::park(),
-            }
-        }
-    }
-
     /// The secret store is reached through `zbus`, whose internal spawns
     /// panic off a Tokio runtime rather than failing — and the GTK main loop
     /// is not one. `spawn_blocking` stands in for those spawns here, because
@@ -460,11 +432,15 @@ mod tests {
     /// Awaiting this off a runtime is what "cancel adding this account" does.
     #[test]
     fn secret_store_work_runs_on_the_core_runtime_whatever_awaits_it() {
-        let answer = block_on(on_runtime(async {
-            tokio::task::spawn_blocking(|| KEY_BYTES)
-                .await
-                .expect("the blocking task ran")
-        }));
+        let answer = crate::test_support::block_on(
+            on_runtime(async {
+                tokio::task::spawn_blocking(|| KEY_BYTES)
+                    .await
+                    .expect("the blocking task ran")
+            }),
+            std::time::Duration::from_secs(30),
+        )
+        .expect("the runtime answered in time");
         assert_eq!(answer.expect("the runtime took the work"), KEY_BYTES);
     }
 

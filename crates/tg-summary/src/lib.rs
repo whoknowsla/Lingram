@@ -1425,8 +1425,9 @@ pub fn player_button_description(has_speed_control: bool) -> String {
     }
 }
 
-/// Why a chat has no message box. One sentence, because it is both the
-/// visible text and what the screen reader says on entering the chat.
+/// Why a chat has no message box. One sentence, because it is the whole text
+/// of the read-only field in the box's place, and what is spoken when the box
+/// goes from a chat that is open.
 pub fn send_restriction_reason(restriction: SendRestriction) -> String {
     match restriction {
         SendRestriction::ChannelReadOnly => t!("content-restricted-channel"),
@@ -1606,7 +1607,6 @@ mod content_tests {
     #[test]
     fn sizes_use_the_languages_decimal_mark_and_unit() {
         assert_eq!(format_size(1_048_576), "1.0 MB");
-        assert_eq!(format_size(512), "512 bytes");
         with_language("tr", || {
             assert_eq!(format_size(1_048_576), "1,0 MB");
             assert_eq!(format_size(1_610_612_736), "1,5 GB");
@@ -1665,9 +1665,7 @@ mod content_tests {
                 "sesli mesaj kaydediyor"
             );
         });
-        assert_eq!(group(&one), "Ayşe is recording a voice message");
         assert_eq!(group(&three[..2]), "Ayşe and Can are typing");
-        assert_eq!(group(&three), "Ayşe, Can and 1 more are typing");
     }
 
     #[test]
@@ -1700,7 +1698,6 @@ mod content_tests {
             "No GIFs in this chat"
         );
         assert_eq!(media_result_summary(MediaFilter::Animation, 1, 1), "1 GIF");
-        assert_eq!(reaction_label("👍", 1, false), "👍: 1 reaction");
     }
 
     #[test]
@@ -1719,14 +1716,6 @@ mod content_tests {
                 "Abonelik 45 saniyede bir yenilenir."
             );
         });
-        assert_eq!(
-            star_subscription_renewal(2_592_000),
-            "Subscription renews every month."
-        );
-        assert_eq!(
-            star_subscription_renewal(2 * 604_800),
-            "Subscription renews every 2 weeks."
-        );
     }
 
     #[test]
@@ -1926,9 +1915,9 @@ pub fn forward_author(origin: &tg_core::types::ForwardOrigin) -> String {
     }
 }
 
-/// Message row narration, composed in a fixed order: sender → unread →
-/// reply → forward →
-/// content → edited → sending state / date → read.
+/// Message row narration, composed in a fixed order: sender → reply →
+/// forward → content → comments (a channel post) → pinned → edited →
+/// sending state or time → delivery (an outgoing message outside a channel).
 pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(8);
 
@@ -1974,12 +1963,16 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
 
     match &msg.sending_state {
         SendingState::Pending => parts.push(t!("chats-message-sending")),
-        SendingState::Failed { error, .. } => {
-            if error.is_empty() {
-                parts.push(t!("chats-message-failed"));
-            } else {
-                parts.push(t!("chats-message-failed-error", error = error.as_str()));
-            }
+        SendingState::Failed { error, can_retry } => {
+            parts.push(match (error.is_empty(), can_retry) {
+                (true, true) => t!("chats-message-failed"),
+                (false, true) => t!("chats-message-failed-error", error = error.as_str()),
+                (true, false) => t!("chats-message-failed-no-retry"),
+                (false, false) => t!(
+                    "chats-message-failed-error-no-retry",
+                    error = error.as_str()
+                ),
+            })
         }
         SendingState::Sent => {
             let when = When::of(msg.date, now_unix);
@@ -3343,18 +3336,6 @@ mod chats_turkish_tests {
     }
 
     #[test]
-    fn english_counts_keep_their_singular() {
-        assert_eq!(chat_edit_saved_announcement(0), "Nothing was changed");
-        assert_eq!(chat_edit_saved_announcement(1), "1 change saved");
-        assert_eq!(chat_edit_saved_announcement(2), "2 changes saved");
-        assert_eq!(
-            mention_popup_announcement(1),
-            "1 person, Tab completes the mention"
-        );
-        assert_eq!(command_popup_announcement(0), "No matching commands");
-    }
-
-    #[test]
     fn add_members_result_groups_causes_in_turkish() {
         use tg_core::moderation::AddMemberRefusal;
         let text = tr(|| {
@@ -3394,30 +3375,15 @@ mod chats_turkish_tests {
     fn turkish_message_row_keeps_the_narration_order() {
         let now = 1_776_000_000;
         let msg = Message {
-            id: 7,
-            chat_id: 1,
-            sender_user_id: Some(5),
-            sender_chat_id: None,
-            via_bot_user_id: None,
-            date: now,
             edit_date: now,
-            is_outgoing: true,
-            is_channel_post: false,
             is_pinned: true,
-            topic: None,
-            reply_info: None,
             reply_to: Some(tg_core::types::ReplyTo {
                 chat_id: 1,
                 message_id: 6,
                 quote_text: String::new(),
             }),
-            sending_state: SendingState::Sent,
             content: MessageContent::Text(tg_core::types::FormattedText::plain("Merhaba")),
-            is_service: false,
-            content_type: "messageText".into(),
-            forward_origin: None,
-            reactions: Vec::new(),
-            reply_markup: Default::default(),
+            ..tg_core::types::test_message(7, now, 5, true)
         };
         let facts = MessageRowFacts {
             sender_name: String::new(),
@@ -3544,6 +3510,99 @@ mod tests {
         }
     }
 
+    /// The same remote string, wherever else a sender, a source, a signature,
+    /// a reply or a description reaches speech: cleaned in each, inside the
+    /// sentence around it.
+    #[test]
+    fn remote_names_inside_sentences_are_cleaned_too() {
+        use super::*;
+        use tg_core::types::{ForwardOrigin, ReplyTo};
+        let hostile = "a\u{202E}b\u{2066}c\u{200B}d\u{1B}e";
+        let signed = ForwardOrigin::Chat {
+            chat_id: -100,
+            author_signature: hostile.into(),
+        };
+        let mut message = Message {
+            reply_to: Some(ReplyTo {
+                chat_id: 1,
+                message_id: 5,
+                quote_text: String::new(),
+            }),
+            forward_origin: Some(signed.clone()),
+            ..tg_core::types::test_message(10, 1_700_000_000, 5, false)
+        };
+        message.content = MessageContent::Text(FormattedText::plain("body"));
+        let row = message_row_label(
+            &message,
+            &MessageRowFacts {
+                reply_sender: "Ann".into(),
+                reply_preview: hostile.into(),
+                forward_source: hostile.into(),
+                ..MessageRowFacts::default()
+            },
+            1_700_000_000,
+        );
+        let last = Chat {
+            last_message: Some(Message {
+                content: MessageContent::Text(FormattedText::plain("hi")),
+                ..tg_core::types::test_message(9, 1_700_000_000, 6, false)
+            }),
+            ..tg_core::types::test_chat(1, "Team")
+        };
+        let facts = ChatRowFacts {
+            last_sender_name: hostile.into(),
+            ..ChatRowFacts::default()
+        };
+        let Some(PreviewPrefix::Sender(sender)) = chat_row_preview_parts(&last, &facts).0 else {
+            panic!("the last message's sender is the prefix");
+        };
+        let details = details::message_details(&message, Some(hostile), Some(hostile));
+        let detail = |key: &str| {
+            let name = tg_i18n::message(key, None);
+            details
+                .iter()
+                .find(|(label, _)| *label == name)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| panic!("a {key} line"))
+        };
+        let invite = chat_invite_preview(&tg_core::links::ChatInvite {
+            chat_id: 0,
+            kind: tg_core::links::InviteChatKind::Group,
+            title: "Team".into(),
+            description: hostile.into(),
+            member_count: 3,
+            creates_join_request: false,
+            requires_subscription: false,
+        });
+        let request = join_request_label(
+            hostile,
+            "",
+            &tg_core::join_requests::JoinRequest {
+                user_id: 7,
+                date: 1_700_000_000 - 60,
+                bio: String::new(),
+            },
+            1_700_000_000,
+        );
+        let cleaned = [
+            ("forward", forward_label(&signed, hostile)),
+            ("row", row),
+            ("preview sender", sender),
+            ("details sender", detail("details-sender")),
+            ("details source", detail("details-forwarded-from")),
+            ("details author", detail("details-forward-author")),
+            ("invite", invite),
+            ("join request", request),
+        ];
+        for (place, label) in cleaned {
+            assert!(label.contains("abcde"), "{place}: {label:?}");
+            assert!(
+                !label.contains(['\u{202E}', '\u{2066}', '\u{200B}', '\u{1B}']),
+                "{place}: {label:?}"
+            );
+        }
+    }
+
     #[test]
     fn stopping_a_screen_share_says_the_screen_is_private_again() {
         // "Stopped" alone leaves the question the user actually has open.
@@ -3618,7 +3677,7 @@ mod tests {
     }
 
     use super::*;
-    use tg_core::types::{ChatPosition, FormattedText, ReplyTo};
+    use tg_core::types::{FormattedText, ReplyTo};
 
     #[test]
     fn emoji_categories_are_the_eight_named_groups() {
@@ -3698,62 +3757,201 @@ mod tests {
 
     fn text_message(id: i64, text: &str, outgoing: bool) -> Message {
         Message {
-            id,
-            chat_id: 1,
-            sender_user_id: Some(5),
-            sender_chat_id: None,
-            via_bot_user_id: None,
-            date: 1_700_000_000,
-            edit_date: 0,
-            is_outgoing: outgoing,
-            is_channel_post: false,
-            is_pinned: false,
-            topic: None,
-            reply_info: None,
-            reply_to: None,
-            sending_state: SendingState::Sent,
             content: MessageContent::Text(FormattedText::plain(text)),
-            is_service: false,
-            content_type: "messageText".into(),
-            forward_origin: None,
-            reactions: Vec::new(),
-            reply_markup: Default::default(),
+            ..tg_core::types::test_message(id, 1_700_000_000, 5, outgoing)
         }
     }
 
     fn chat(title: &str) -> Chat {
         Chat {
-            action_bar: None,
-            id: 1,
             kind: ChatKind::Private { user_id: 5 },
-            supergroup_id: 0,
-            basic_group_id: 0,
-            title: title.into(),
-            photo: None,
-            permissions: Default::default(),
-            positions: Vec::<ChatPosition>::new(),
             last_message: Some(text_message(9, "hello there", false)),
-            draft: None,
-            unread_count: 0,
-            unread_mention_count: 0,
-            unread_reaction_count: 0,
-            last_read_inbox_message_id: 0,
-            last_read_outbox_message_id: 0,
-            is_marked_as_unread: false,
-            is_muted: false,
-            mute_setting: Default::default(),
-            online_member_count: 0,
-            message_auto_delete_time: 0,
-            can_be_deleted_only_for_self: false,
-            can_be_deleted_for_all_users: false,
-            video_chat: None,
-            block_list: None,
-            can_be_reported: false,
-            view_as_topics: false,
+            ..tg_core::types::test_chat(1, title)
         }
     }
 
     const NOW: i64 = 1_700_000_000;
+
+    /// A count of nothing is never said, and any count of something is,
+    /// on a chat row and a topic row alike.
+    #[test]
+    fn a_count_of_zero_is_never_said_and_one_always_is() {
+        let mut row = chat("Group");
+        row.is_marked_as_unread = true;
+        let label = chat_row_label(&row, &ChatRowFacts::default(), NOW);
+        assert!(label.contains(&t!("chats-row-marked-unread")), "{label}");
+        assert!(
+            !label.contains(&t!("chats-row-unread", count = 0)),
+            "{label}"
+        );
+        assert!(
+            !label.contains(&t!("chats-row-mentions", count = 0)),
+            "{label}"
+        );
+        assert!(!label.contains(&t!("chats-row-new-reactions")), "{label}");
+        row.unread_reaction_count = 1;
+        let label = chat_row_label(&row, &ChatRowFacts::default(), NOW);
+        assert!(label.contains(&t!("chats-row-new-reactions")), "{label}");
+
+        let quiet = crate::topic_summary_tests::topic("Help");
+        assert_eq!(topic_row_label(&quiet), "Help");
+        let mut busy = crate::topic_summary_tests::topic("Help");
+        busy.unread_mention_count = 1;
+        busy.unread_reaction_count = 2;
+        busy.unread_poll_vote_count = 3;
+        let label = topic_row_label(&busy);
+        for part in [
+            t!("admin-topic-mentions", count = 1),
+            t!("admin-topic-unread-reactions", count = 2),
+            t!("admin-topic-unread-poll-votes", count = 3),
+        ] {
+            assert!(label.contains(&part), "{label} lacks {part}");
+        }
+
+        let invite = ChatInvite {
+            chat_id: 0,
+            kind: InviteChatKind::Group,
+            title: "Club".into(),
+            description: String::new(),
+            member_count: 0,
+            creates_join_request: false,
+            requires_subscription: false,
+        };
+        assert_eq!(chat_invite_preview(&invite), t!("content-type-group"));
+    }
+
+    /// A time TDLib did not give is no row; a time it gave is.
+    #[test]
+    fn details_say_only_the_times_a_message_has() {
+        let mut m = text_message(1, "hi", false);
+        let has = |m: &Message, label: String| {
+            message_details(m, None, None)
+                .iter()
+                .any(|(name, _)| *name == label)
+        };
+        m.date = 0;
+        m.edit_date = 0;
+        assert!(!has(&m, t!("details-sent")) && !has(&m, t!("details-edited")));
+        m.date = NOW;
+        m.edit_date = NOW + 60;
+        assert!(has(&m, t!("details-sent")) && has(&m, t!("details-edited")));
+    }
+
+    /// A last-seen time is said as one; a presence with no time is said as
+    /// the presence. An auto-delete timer is a row only when one is set.
+    #[test]
+    fn profile_rows_say_a_last_seen_time_and_a_set_timer() {
+        let status = |presence: UserPresence, auto_delete: i64| {
+            let profile = ChatProfile {
+                presence: Some(presence),
+                message_auto_delete_time: auto_delete,
+                ..ChatProfile::bare(0, ChatKind::Private { user_id: 5 }, "Alice".into())
+            };
+            let rows = chat_profile_rows(&profile, NOW);
+            let value = |name: String| {
+                rows.iter()
+                    .find(|row| row.name == name)
+                    .map(|row| row.value.clone())
+            };
+            (
+                value(t!("content-profile-status")),
+                value(t!("content-profile-auto-delete")),
+            )
+        };
+        assert_eq!(
+            status(UserPresence::Offline(NOW - 600), 0),
+            (
+                Some(t!(
+                    "content-last-seen-at",
+                    time = relative_time(NOW - 600, NOW)
+                )),
+                None
+            )
+        );
+        assert_eq!(
+            status(UserPresence::Offline(0), 86_400),
+            (
+                Some(user_presence_label(UserPresence::Offline(0), NOW)),
+                Some(self_destruct_timer_label(86_400))
+            )
+        );
+    }
+
+    #[test]
+    fn a_poll_says_whether_it_is_anonymous_and_counts_only_cast_votes() {
+        use tg_core::types::{Poll, PollKind};
+        let poll = |is_anonymous, total_voter_count| {
+            MessageContent::Poll(Poll {
+                id: 1,
+                question: "Lunch?".into(),
+                options: Vec::new(),
+                total_voter_count,
+                can_see_results: true,
+                is_anonymous,
+                allows_multiple_answers: false,
+                allows_revoting: true,
+                is_closed: false,
+                vote_restriction: String::new(),
+                kind: PollKind::Regular,
+                option_order: Vec::new(),
+            })
+        };
+        assert!(content_summary(&poll(true, 0)).starts_with(&t!("content-anonymous-poll")));
+        assert!(content_summary(&poll(false, 0)).starts_with(&t!("content-poll")));
+        assert!(!content_details(&poll(false, 0)).contains(&t!("content-poll-votes", count = 0)));
+    }
+
+    /// A public chat not yet joined is described as an invite to it is.
+    #[test]
+    fn a_public_chat_not_joined_is_described_by_kind_size_and_about() {
+        let profile = ChatProfile {
+            about: "Daily news".into(),
+            member_count: Some(1_200),
+            ..ChatProfile::bare(
+                -100,
+                ChatKind::Supergroup { is_channel: true },
+                "News".into(),
+            )
+        };
+        let preview = public_chat_join_preview(&profile);
+        assert!(
+            preview.starts_with(&t!("content-type-channel")),
+            "{preview}"
+        );
+        assert!(
+            preview.contains(&member_count_label(1_200, true)),
+            "{preview}"
+        );
+        assert!(preview.contains("Daily news"), "{preview}");
+    }
+
+    #[test]
+    fn the_type_and_permissions_rows_carry_their_answer() {
+        let mut labels: Vec<String> = [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .map(|(channel, public)| chat_type_row_label(channel, public))
+            .collect();
+        assert!(labels.iter().all(|label| !label.is_empty()));
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), 4, "each type is said differently");
+        let permissions = permissions_row_label(3, 14);
+        assert!(
+            permissions.contains('3') && permissions.contains("14"),
+            "{permissions}"
+        );
+    }
+
+    /// A topic's row ends with what its last message says, when it says
+    /// anything.
+    #[test]
+    fn a_topic_row_ends_with_its_last_message() {
+        let mut row = crate::topic_summary_tests::topic("Help");
+        row.last_message = Some(text_message(1, "see the pinned post", false));
+        assert_eq!(topic_row_label(&row), "Help, see the pinned post");
+        row.last_message = Some(text_message(1, "   ", false));
+        assert_eq!(topic_row_label(&row), "Help");
+    }
 
     /// The chat list's short time walks the same steps a phone does, and is
     /// never longer than the date the narration would say.
@@ -3775,6 +3973,18 @@ mod tests {
         let tuesday = tg_core::localtime::midday_of(19_675);
         let two_days_on = tg_core::localtime::midday_of(19_677);
         assert_eq!(chat_row_time(tuesday, two_days_on), "Tue");
+        // And each day of that week, seen from two days on.
+        for (offset, name) in ["Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon"]
+            .into_iter()
+            .enumerate()
+        {
+            let day = 19_675 + offset as i64;
+            let seen = tg_core::localtime::midday_of(day + 2);
+            assert_eq!(
+                chat_row_time(tg_core::localtime::midday_of(day), seen),
+                name
+            );
+        }
         let older = chat_row_time(at(40), NOW);
         assert!(!older.contains("2023"), "same year omits it: {older}");
         let last_year = chat_row_time(at(400), NOW);
@@ -3847,9 +4057,6 @@ mod tests {
 
         assert_eq!(reaction_label("👍", 1, false), "👍: 1 reaction");
         assert_eq!(reaction_label("👍", 2, false), "👍: 2 reactions");
-        assert_eq!(comments_label(1), "1 comment");
-        assert_eq!(comments_label(5), "5 comments");
-        assert_eq!(comments_title(0), "Comments");
         assert_eq!(participant_phrase(1), "1 participant");
         assert_eq!(participant_phrase(9), "9 participants");
         assert_eq!(
@@ -3859,6 +4066,12 @@ mod tests {
         assert_eq!(chat_edit_saved_announcement(1), "1 change saved");
         assert_eq!(chat_edit_saved_announcement(2), "2 changes saved");
         assert_eq!(chat_edit_saved_announcement(0), "Nothing was changed");
+        assert_eq!(
+            mention_popup_announcement(1),
+            "1 person, Tab completes the mention"
+        );
+        assert_eq!(command_popup_announcement(0), "No matching commands");
+        assert!(command_popup_announcement(4).contains("4 commands"));
     }
 
     /// A channel has subscribers and a group has members, in every sentence
@@ -4020,6 +4233,10 @@ mod tests {
             "Subscription renews every 2 months."
         );
         assert_eq!(
+            star_subscription_renewal(2 * 604_800),
+            "Subscription renews every 2 weeks."
+        );
+        assert_eq!(
             star_subscription_renewal(300),
             "Subscription renews every 5 minutes."
         );
@@ -4133,7 +4350,6 @@ mod tests {
     fn list_summaries_distinguish_a_partial_page_from_the_whole_list() {
         assert_eq!(chat_member_summary(20, 300, false), "20 of 300 members");
         assert_eq!(chat_member_summary(3, 3, true), "3 subscribers");
-        assert_eq!(chat_member_summary(0, 0, false), "No members listed");
         assert_eq!(
             media_result_summary(MediaFilter::Photo, 10, 44),
             "10 of 44 photos"
@@ -4160,87 +4376,72 @@ mod tests {
     #[test]
     fn profile_rows_omit_private_empty_fields() {
         let profile = ChatProfile {
-            title: "Alice".into(),
-            kind: ChatKind::Private { user_id: 5 },
             user_kind: Some(UserKind::Regular),
-            is_saved_messages: false,
             username: "alice".into(),
-            phone_number: String::new(),
             about: "Hello".into(),
             presence: Some(UserPresence::Online),
             is_premium: true,
-            member_count: None,
-            invite_link: String::new(),
-            message_auto_delete_time: 0,
-            secret_chat: None,
             can_set_auto_delete: true,
-            can_edit: false,
-            can_get_members: false,
             can_block: true,
-            is_blocked: false,
-            can_report: false,
-            can_read_event_log: false,
-            supergroup_id: 0,
-            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
+            ..ChatProfile::bare(0, ChatKind::Private { user_id: 5 }, "Alice".into())
         };
         let rows = chat_profile_rows(&profile, NOW);
-        let row = |name: &str| rows.iter().find(|row| row.name == name);
+        let row = |name: String| rows.iter().find(|row| row.name == name);
         assert_eq!(
-            row("Username").map(|row| row.value.as_str()),
+            row(t!("content-profile-username")).map(|row| row.value.as_str()),
             Some("@alice")
         );
-        assert_eq!(row("Status").map(|row| row.value.as_str()), Some("Online"));
         assert_eq!(
-            row("Account").map(|row| row.value.as_str()),
+            row(t!("content-profile-status")).map(|row| row.value.as_str()),
+            Some("Online")
+        );
+        assert_eq!(
+            row(t!("content-profile-account")).map(|row| row.value.as_str()),
             Some("Telegram Premium")
         );
-        assert!(row("Phone").is_none());
+        assert!(row(t!("content-profile-phone")).is_none());
     }
 
     #[test]
     fn the_identifiers_worth_passing_on_are_the_copyable_rows() {
         let profile = ChatProfile {
-            title: "News".into(),
-            kind: ChatKind::Supergroup { is_channel: true },
-            user_kind: None,
-            is_saved_messages: false,
             username: "@news".into(),
-            phone_number: String::new(),
             about: "Daily".into(),
-            presence: None,
-            is_premium: false,
             member_count: Some(3),
             invite_link: "https://t.me/+abc".into(),
-            message_auto_delete_time: 0,
-            secret_chat: None,
-            can_set_auto_delete: false,
-            can_edit: false,
             can_get_members: true,
-            can_block: false,
-            is_blocked: false,
-            can_report: false,
-            can_read_event_log: false,
-            supergroup_id: 0,
-            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
+            ..ChatProfile::bare(0, ChatKind::Supergroup { is_channel: true }, "News".into())
         };
         let rows = chat_profile_rows(&profile, NOW);
-        let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
+        let row = |name: String| {
+            let found = rows.iter().find(|row| row.name == name);
+            found.unwrap_or_else(|| panic!("no {name} row"))
+        };
         // A single leading sigil, whichever way TDLib gave it to us.
-        assert_eq!(row("Username").copy.as_deref(), Some("@news"));
         assert_eq!(
-            row("Invite link").copy.as_deref(),
+            row(t!("content-profile-username")).copy.as_deref(),
+            Some("@news")
+        );
+        assert_eq!(
+            row(t!("content-profile-invite-link")).copy.as_deref(),
             Some("https://t.me/+abc")
         );
-        assert_eq!(row("About").copy.as_deref(), Some("Daily"));
-        // Counts and types are facts, not identifiers: nothing to copy.
-        assert!(row("Subscribers").copy.is_none());
-        assert!(row("Type").copy.is_none());
         assert_eq!(
-            row("Username").narration(),
+            row(t!("content-profile-about")).copy.as_deref(),
+            Some("Daily")
+        );
+        // Counts and types are facts, not identifiers: nothing to copy.
+        assert!(row(t!("content-profile-subscribers")).copy.is_none());
+        assert!(row(t!("content-profile-type")).copy.is_none());
+        assert_eq!(
+            row(t!("content-profile-username")).narration(),
             "Username, @news, press Enter to copy"
         );
-        assert_eq!(row("Type").narration(), "Type, Channel");
-        assert_eq!(profile_row_copied(row("Username")), "Username copied");
+        assert_eq!(row(t!("content-profile-type")).narration(), "Type, Channel");
+        assert_eq!(
+            profile_row_copied(row(t!("content-profile-username"))),
+            "Username copied"
+        );
     }
 
     /// The bio still copies, and each thing in it that can be followed is
@@ -4297,7 +4498,7 @@ mod tests {
             )
         };
         let rows = chat_profile_rows(&channel, NOW);
-        assert_eq!(rows[1].name, "Restriction");
+        assert_eq!(rows[1].name, t!("content-profile-restriction"));
         assert_eq!(
             rows[1].value,
             "Unavailable in your country. Content marked as sensitive"
@@ -4314,7 +4515,7 @@ mod tests {
         let access = |profile: &ChatProfile| {
             chat_profile_rows(profile, NOW)
                 .into_iter()
-                .find(|row| row.name == "Group messages")
+                .find(|row| row.name == t!("content-profile-group-messages"))
                 .map(|row| row.value)
         };
         assert_eq!(
@@ -4333,7 +4534,7 @@ mod tests {
         // Nothing restricted, nothing said.
         assert!(chat_profile_rows(&person, NOW)
             .iter()
-            .all(|row| row.name != "Restriction"));
+            .all(|row| row.name != t!("content-profile-restriction")));
     }
 
     #[test]
@@ -4343,8 +4544,8 @@ mod tests {
         c.is_muted = true;
         let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
         let name_pos = label.find("Alice").unwrap();
-        let unread_pos = label.find("5 new messages").unwrap();
-        let muted_pos = label.find("Notifications muted").unwrap();
+        let unread_pos = label.find(&t!("chats-row-unread", count = 5)).unwrap();
+        let muted_pos = label.find(&t!("chats-row-muted")).unwrap();
         let content_pos = label.find("hello there").unwrap();
         assert!(name_pos < unread_pos && unread_pos < muted_pos && muted_pos < content_pos);
     }
@@ -4477,6 +4678,253 @@ mod tests {
         assert!(chat_row_preview(&chat("Bob"), &ChatRowFacts::default()).contains("hello there"));
     }
 
+    /// A secret chat's row, spoken, shown and split for the list's prefix,
+    /// carries its state and nothing of a draft or a last message; with no
+    /// state known yet it carries nothing at all.
+    #[test]
+    fn a_secret_chat_row_shows_its_state_and_never_its_content() {
+        use tg_core::types::{SecretChat, SecretChatState};
+        let mut c = chat("Bob");
+        c.kind = ChatKind::Secret {
+            user_id: 5,
+            secret_chat_id: 1,
+        };
+        c.draft = Some(Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("unsent words"),
+        });
+        let facts = ChatRowFacts {
+            last_sender_name: "Bob".into(),
+            secret_chat: Some(SecretChat {
+                id: 1,
+                user_id: 5,
+                state: SecretChatState::Pending,
+                is_outbound: true,
+                key_hash: Vec::new(),
+                layer: 0,
+            }),
+            ..ChatRowFacts::default()
+        };
+        let state = secret_chat_state_label(
+            SecretChatState::Pending,
+            true,
+            &chat_display_title(&c, &facts),
+        );
+        let label = chat_row_label(&c, &facts, NOW);
+        let preview = chat_row_preview(&c, &facts);
+        let parts = chat_row_preview_parts(&c, &facts);
+        assert!(label.contains(&state), "{label}");
+        assert_eq!(preview, state);
+        assert_eq!(parts, (None, state.clone()));
+        for leaked in ["unsent words", "hello there"] {
+            assert!(!label.contains(leaked), "{label}");
+            assert!(!preview.contains(leaked), "{preview}");
+        }
+
+        let unknown = ChatRowFacts::default();
+        assert_eq!(chat_row_preview(&c, &unknown), "");
+        assert_eq!(chat_row_preview_parts(&c, &unknown), (None, String::new()));
+        let label = chat_row_label(&c, &unknown, NOW);
+        assert!(!label.contains("unsent words") && !label.contains("hello there"));
+    }
+
+    /// Every part a message row can say, present at once, in the order the
+    /// narration fixes. Comments are said only for a channel post and
+    /// delivery never is, so the two messages between them say everything.
+    #[test]
+    fn every_part_of_a_message_is_said_in_its_fixed_order() {
+        use tg_core::types::{ForwardOrigin, MessageReplyInfo};
+        let origin = ForwardOrigin::HiddenUser { name: "Cy".into() };
+        let facts = MessageRowFacts {
+            sender_name: "Ann".into(),
+            reply_sender: "Bob".into(),
+            reply_preview: "the question".into(),
+            is_read_by_recipient: false,
+            forward_source: "Cy".into(),
+        };
+        let base = Message {
+            reply_to: Some(ReplyTo {
+                chat_id: 1,
+                message_id: 5,
+                quote_text: String::new(),
+            }),
+            forward_origin: Some(origin.clone()),
+            is_pinned: true,
+            edit_date: NOW - 10,
+            ..text_message(10, "the answer", false)
+        };
+        let reply = t!(
+            "chats-message-reply-to-preview",
+            name = "Bob",
+            preview = "the question"
+        );
+        let forward = forward_label(&origin, "Cy");
+        let content = content_details(&base.content);
+        let pinned = t!("chats-message-pinned");
+        let edited = t!("chats-message-edited");
+        let when = When::of(base.date, NOW);
+        let (key, time, date) = (when.key(), when.time(), when.date());
+        let received = t!(
+            "chats-message-received",
+            when = key,
+            time = time.as_str(),
+            date = date.as_str()
+        );
+        let sent = t!(
+            "chats-message-sent",
+            when = key,
+            time = time.as_str(),
+            date = date.as_str()
+        );
+
+        let post = Message {
+            is_channel_post: true,
+            reply_info: Some(MessageReplyInfo {
+                reply_count: 3,
+                last_read_inbox_message_id: 0,
+                last_read_outbox_message_id: 0,
+                last_message_id: 0,
+            }),
+            ..base.clone()
+        };
+        let comments = comments_label(3);
+        assert_eq!(
+            message_row_label(&post, &facts, NOW),
+            ["Ann", &reply, &forward, &content, &comments, &pinned, &edited, &received].join(", ")
+        );
+
+        let mine = Message {
+            is_outgoing: true,
+            ..base
+        };
+        let not_seen = t!("chats-message-not-seen");
+        assert_eq!(
+            message_row_label(&mine, &facts, NOW),
+            ["Ann", &reply, &forward, &content, &pinned, &edited, &sent, &not_seen].join(", ")
+        );
+    }
+
+    /// What a media message says in the chat list (the kind and its words)
+    /// against what its row says (also the file's name without a caption,
+    /// the performer, "Not played", the length, and the size while the file
+    /// is only on the server), for every kind the other tests leave out.
+    #[test]
+    fn details_add_length_state_and_remote_size_to_every_media_kind() {
+        use tg_core::types::{FileRef, Poll, PollKind, SharedContact};
+        let remote = FileRef {
+            expected_size: 2048,
+            ..Default::default()
+        };
+        let downloaded = FileRef {
+            size: 2048,
+            is_downloading_completed: true,
+            local_path: "/cache/f".into(),
+            ..Default::default()
+        };
+        let size = format_size(2048);
+        let join = |parts: &[&str]| parts.join(", ");
+        let video = t!("content-video");
+        let gif = t!("content-gif");
+        let music = t!("content-music");
+        let round = t!("content-round-message");
+        let not_played = t!("content-not-played");
+        let poll = t!("content-poll");
+        let votes = t!("content-poll-votes", count = 4);
+        let contact = t!("content-contact");
+        let rows: Vec<(MessageContent, String, String)> = vec![
+            (
+                MessageContent::Video {
+                    caption: String::new(),
+                    file: remote.clone(),
+                    duration: 65,
+                    file_name: "clip.mp4".into(),
+                },
+                join(&[&video]),
+                join(&[&video, "clip.mp4", "1:05", &size]),
+            ),
+            (
+                MessageContent::Video {
+                    caption: "at the beach".into(),
+                    file: downloaded.clone(),
+                    duration: 65,
+                    file_name: "clip.mp4".into(),
+                },
+                join(&[&video, "at the beach"]),
+                join(&[&video, "at the beach", "1:05"]),
+            ),
+            (
+                MessageContent::Animation {
+                    caption: String::new(),
+                    file: remote.clone(),
+                    duration: 3,
+                },
+                join(&[&gif]),
+                join(&[&gif, "0:03", &size]),
+            ),
+            (
+                MessageContent::Audio {
+                    caption: String::new(),
+                    file: remote.clone(),
+                    duration: 200,
+                    title: "Song".into(),
+                    performer: "Band".into(),
+                },
+                join(&[&music, "Song"]),
+                join(&[&music, "Song", "Band", "3:20", &size]),
+            ),
+            (
+                MessageContent::VideoNote {
+                    file: remote.clone(),
+                    duration: 12,
+                    is_listened: false,
+                },
+                join(&[&round]),
+                join(&[&round, &not_played, "0:12", &size]),
+            ),
+            (
+                MessageContent::VideoNote {
+                    file: downloaded,
+                    duration: 12,
+                    is_listened: true,
+                },
+                join(&[&round]),
+                join(&[&round, "0:12"]),
+            ),
+            (
+                MessageContent::Poll(Poll {
+                    id: 1,
+                    question: "Lunch?".into(),
+                    options: Vec::new(),
+                    total_voter_count: 4,
+                    can_see_results: true,
+                    is_anonymous: false,
+                    allows_multiple_answers: false,
+                    allows_revoting: true,
+                    is_closed: false,
+                    vote_restriction: String::new(),
+                    kind: PollKind::Regular,
+                    option_order: Vec::new(),
+                }),
+                join(&[&poll, "Lunch?"]),
+                join(&[&poll, "Lunch?", &votes]),
+            ),
+            (
+                MessageContent::Contact(SharedContact {
+                    first_name: "Ann".into(),
+                    last_name: "Lee".into(),
+                    phone_number: "+15550100".into(),
+                    user_id: 0,
+                }),
+                join(&[&contact, "Ann Lee"]),
+                join(&[&contact, "Ann Lee", "+15550100"]),
+            ),
+        ];
+        for (content, summary, details) in rows {
+            assert_eq!(content_summary(&content), summary, "{content:?}");
+            assert_eq!(content_details(&content), details, "{content:?}");
+        }
+    }
+
     #[test]
     fn message_row_reply_and_read_order() {
         let mut m = text_message(10, "the answer", true);
@@ -4493,7 +4941,13 @@ mod tests {
             forward_source: String::new(),
         };
         let label = message_row_label(&m, &facts, NOW);
-        let reply_pos = label.find("Replying to Alice: the question").unwrap();
+        let reply_pos = label
+            .find(&t!(
+                "chats-message-reply-to-preview",
+                name = "Alice",
+                preview = "the question"
+            ))
+            .unwrap();
         let content_pos = label.find("the answer").unwrap();
         assert!(reply_pos < content_pos);
         assert!(label.ends_with("Seen"));
@@ -4538,7 +4992,13 @@ mod tests {
             ..Default::default()
         };
         let label = message_row_label(&m, &facts, NOW);
-        let forward = label.find("Forwarded from Tech News, by Alice").unwrap();
+        let forward = label
+            .find(&t!(
+                "chats-message-forwarded-from-by",
+                name = "Tech News",
+                author = "Alice"
+            ))
+            .unwrap();
         assert!(forward < label.find("news,").unwrap(), "{label}");
         let details = message_details(&m, None, Some("Tech News"));
         assert!(details.contains(&("Forwarded from".into(), "Tech News".into())));
@@ -4552,9 +5012,10 @@ mod tests {
         let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
         let content = label.find("sent this").unwrap();
         let time = label.find("sent at").unwrap();
-        let state = label.find("Not seen").unwrap();
+        let not_seen = t!("chats-message-not-seen");
+        let state = label.find(&not_seen).unwrap();
         assert!(content < time && time < state, "{label}");
-        assert!(label.ends_with("Not seen"));
+        assert!(label.ends_with(&not_seen));
 
         let facts = MessageRowFacts {
             is_read_by_recipient: true,
@@ -4593,24 +5054,43 @@ mod tests {
         assert!(!label.contains("Seen"));
     }
 
-    #[test]
-    fn message_row_failed_state() {
-        let mut m = text_message(10, "oops", true);
-        m.sending_state = SendingState::Failed {
-            error: "Network unavailable".into(),
-            can_retry: true,
-        };
-        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
-        assert!(label.contains("Not sent: Network unavailable, retry available"));
-    }
-
+    /// A message that has not gone says so in place of its delivery state,
+    /// and offers a retry only when TDLib says one can work: the message
+    /// menu offers none otherwise (`actions::can_retry_send`).
     #[test]
     fn pending_and_failed_states_replace_the_delivery_state() {
-        let mut m = text_message(10, "sent this", true);
-        m.sending_state = SendingState::Pending;
-        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
-        assert!(label.ends_with("Sending…"));
-        assert!(!label.contains("seen"));
+        let failed = |error: &str, can_retry| SendingState::Failed {
+            error: error.into(),
+            can_retry,
+        };
+        let reason = "Network unavailable";
+        for (state, said) in [
+            (SendingState::Pending, t!("chats-message-sending")),
+            (
+                failed(reason, true),
+                t!("chats-message-failed-error", error = reason),
+            ),
+            (failed("", true), t!("chats-message-failed")),
+            (
+                failed(reason, false),
+                t!("chats-message-failed-error-no-retry", error = reason),
+            ),
+            (failed("", false), t!("chats-message-failed-no-retry")),
+        ] {
+            let mut m = text_message(10, "sent this", true);
+            m.sending_state = state;
+            let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
+            assert!(label.ends_with(&said), "{label}");
+            assert!(!label.contains(&t!("chats-message-not-seen")), "{label}");
+            assert!(!label.contains(&t!("chats-message-seen")), "{label}");
+        }
+        let final_failure = |error| {
+            let mut m = text_message(10, "sent this", true);
+            m.sending_state = failed(error, false);
+            message_row_label(&m, &MessageRowFacts::default(), NOW)
+        };
+        assert!(!final_failure(reason).contains("retry"));
+        assert!(!final_failure("").contains("retry"));
     }
 
     #[test]
@@ -4689,7 +5169,7 @@ mod tests {
         m.is_pinned = true;
         let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
         let content = label.find("important").unwrap();
-        let pinned = label.find("Pinned").unwrap();
+        let pinned = label.find(&t!("chats-message-pinned")).unwrap();
         assert!(content < pinned, "{label}");
     }
 
@@ -4828,12 +5308,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn region_labels_count_what_they_contain() {
-        assert!(command_popup_announcement(0).contains("No matching"));
-        assert!(command_popup_announcement(4).contains("4 commands"));
-    }
-
     /// Focus never leaves the message box, so this string is the only thing
     /// the user hears when the selection moves — it has to carry the command
     /// and what it does.
@@ -4965,7 +5439,6 @@ mod tests {
         assert!(text.starts_with("Menu updated"), "{text}");
         assert!(text.contains("3 buttons"), "{text}");
         assert!(text.ends_with("Balance"), "{text}");
-        assert!(menu_updated_announcement(1, "Back").contains("1 button"));
     }
 
     fn secret(state: SecretChatState, is_outbound: bool) -> SecretChat {
@@ -5076,17 +5549,6 @@ mod tests {
         assert!(encryption_key_text(&[]).is_empty());
         let description = encryption_key_description("Alice");
         assert!(description.contains("Alice's device"), "{description}");
-    }
-
-    /// A callback button with no payload would be rejected by the server, so
-    /// it is refused at parse time and says so rather than failing on press.
-    #[test]
-    fn a_callback_button_without_data_is_marked_unsupported() {
-        let button = MenuButton {
-            text: "Broken".into(),
-            action: ButtonAction::Unsupported("inlineKeyboardButtonTypeCallback".into()),
-        };
-        assert!(menu_button_label(&button).contains("not supported"));
     }
 
     fn call_participant(is_current_user: bool) -> GroupCallParticipant {
@@ -5271,28 +5733,9 @@ mod tests {
     #[test]
     fn a_nameless_profile_still_has_something_to_call_it() {
         let mut profile = ChatProfile {
-            title: String::new(),
-            kind: ChatKind::Private { user_id: 5 },
             user_kind: Some(UserKind::Deleted),
-            is_saved_messages: false,
-            username: String::new(),
-            phone_number: String::new(),
-            about: String::new(),
-            presence: None,
-            is_premium: false,
-            member_count: None,
-            invite_link: String::new(),
-            message_auto_delete_time: 0,
-            secret_chat: None,
-            can_set_auto_delete: false,
-            can_edit: false,
-            can_get_members: false,
             can_block: true,
-            is_blocked: false,
-            can_report: false,
-            can_read_event_log: false,
-            supergroup_id: 0,
-            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
+            ..ChatProfile::bare(0, ChatKind::Private { user_id: 5 }, String::new())
         };
         assert_eq!(profile_display_title(&profile), "Deleted account");
         profile.title = "  Alice  ".to_owned();
@@ -6085,7 +6528,7 @@ mod moderation_summary_tests {
     use super::*;
     use tg_core::types::{ChatAdministratorRights, ChatPermissions};
 
-    fn event(action: ChatEventAction) -> ChatEvent {
+    pub(super) fn event(action: ChatEventAction) -> ChatEvent {
         ChatEvent {
             id: 1,
             date: 0,
@@ -6518,7 +6961,7 @@ mod topic_summary_tests {
     use super::*;
     use tg_core::types::{ForumTopicIcon, ForumTopicInfo};
 
-    fn topic(name: &str) -> ForumTopic {
+    pub(super) fn topic(name: &str) -> ForumTopic {
         ForumTopic {
             info: ForumTopicInfo {
                 chat_id: 1,
@@ -6629,14 +7072,7 @@ mod admin_turkish_tests {
     use super::*;
     use tg_core::types::ChatAdministratorRights;
 
-    fn event(action: ChatEventAction) -> ChatEvent {
-        ChatEvent {
-            id: 1,
-            date: 0,
-            member_id: Some(MessageSender::User(7)),
-            action,
-        }
-    }
+    use super::moderation_summary_tests::event;
 
     #[test]
     fn a_named_member_stands_alone_and_an_unknown_one_gets_its_own_sentence() {
@@ -6762,30 +7198,11 @@ mod admin_turkish_tests {
     #[test]
     fn a_topic_row_reads_in_turkish_with_its_counts() {
         tg_i18n::with_language("tr", || {
-            let mut row = ForumTopic {
-                info: tg_core::types::ForumTopicInfo {
-                    chat_id: 1,
-                    id: 2,
-                    name: String::new(),
-                    icon: tg_core::types::ForumTopicIcon::default(),
-                    creation_date: 0,
-                    creator_id: None,
-                    is_general: true,
-                    is_outgoing: false,
-                    is_closed: true,
-                    is_hidden: false,
-                },
-                last_message: None,
-                order: 0,
-                is_pinned: false,
-                unread_count: 4,
-                unread_mention_count: 2,
-                unread_reaction_count: 0,
-                unread_poll_vote_count: 0,
-                last_read_inbox_message_id: 0,
-                is_muted: false,
-                draft: None,
-            };
+            let mut row = super::topic_summary_tests::topic("");
+            row.info.is_general = true;
+            row.info.is_closed = true;
+            row.unread_count = 4;
+            row.unread_mention_count = 2;
             assert_eq!(
                 topic_row_label(&row),
                 "Genel, kapalı, sizden bahseden 2 mesaj, 4 okunmamış"

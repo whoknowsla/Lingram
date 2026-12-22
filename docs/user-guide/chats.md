@@ -173,10 +173,10 @@ person.
 ### Before and after the other device accepts
 
 Until the other person's device comes online and accepts, the secret chat
-has no message box. Lingram says
-**Waiting for the other person's device to accept this secret chat** in its
-place, and the chat list row says it is waiting. Once their device accepts,
-the message box appears. If the secret chat is cancelled, it says
+has no message box. A read-only **Message** field in its place says
+**Waiting for the other person's device to accept this secret chat**, and the
+chat list row says it is waiting. Once their device accepts, the message box
+appears. If the secret chat is cancelled, the field says
 **This secret chat was cancelled**.
 
 A secret chat's row in the chat list never shows message text, only where
@@ -349,7 +349,10 @@ kind, newest first, and a status line says how many there are.
 ## Chats you cannot write in
 
 Where you cannot send messages, the conversation has no message box. In its
-place a sentence says why, and Lingram says it when you open the chat:
+place is a read-only field, also named **Message**, that says why. Press `Tab`
+from the messages, as you would to write one, and Orca reads it. Lingram does
+not say it when you open the chat; it speaks up only if the message box goes
+away while the chat is open. The field holds one of these:
 
 - **Only admins can post in this channel**
 - **Sending messages is turned off in this group**
@@ -358,9 +361,11 @@ place a sentence says why, and Lingram says it when you open the chat:
 - **Waiting for the other person's device to accept this secret chat**
 - **This secret chat was cancelled**
 - **This topic is closed**
-- **You blocked this person. Unblock them to send messages**, or
-  **You blocked this bot. Unblock it to write here**
 - **This account was deleted, so messages cannot be sent to it**
+
+In a chat with someone you blocked, an **Unblock user** or **Unblock bot**
+button takes that place instead; see
+[Blocking and unblocking](#blocking-and-unblocking).
 
 A basic group you created and then left reads **Join this chat to send
 messages**, as for anyone who left it.

@@ -312,7 +312,10 @@ To save a message's photo, video, file or audio to a folder you choose:
    name if you want, and save.
 
 When it is saved, Lingram says "Saved as" followed by the whole path, so you
-know where it went. If the save dialog itself cannot open, for example
+know where it went. In the Flatpak, on a desktop that cannot tell Lingram
+the real folder, it says "Saved as" with the file's name and "in the folder
+you chose" instead (see
+[How the Flatpak differs](installation.md#how-the-flatpak-differs)). If the save dialog itself cannot open, for example
 because the desktop's file chooser failed, Lingram says urgently "Could not
 save the file" and the reason. Closing the dialog without saving says
 nothing.

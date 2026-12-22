@@ -1,0 +1,58 @@
+# Lingram as an rpm, made by scripts/build-packages.sh from the release
+# archive. Nothing is compiled: the files are the archive's, byte for byte
+# (invariant 186), so rpm's usual post-install processing, which strips,
+# rewrites build IDs and splits debugging information, is turned off.
+%global __os_install_post %{nil}
+%global debug_package %{nil}
+%global _build_id_links none
+# libtdjson and libntgcalls are Lingram's own copies, found beside the
+# binary through its $ORIGIN search path: they are neither offered to other
+# packages nor asked of the system.
+%global __provides_exclude_from ^/usr/lib/lingram/.*$
+%global __requires_exclude ^lib(tdjson|ntgcalls)\\.so.*$
+
+Name:           lingram
+Version:        @VERSION@
+Release:        1
+Summary:        Telegram client for the keyboard and the Orca screen reader
+License:        GPL-3.0-or-later AND LGPL-3.0-or-later AND BSL-1.0
+URL:            https://github.com/whoknowsla/Lingram
+# The libraries the binaries link are required automatically, by soname, so
+# the same package installs on Fedora and openSUSE. GStreamer's plugin sets
+# are loaded at runtime and are named for both distributions.
+Requires:       (gstreamer1-plugins-base or gstreamer-plugins-base)
+Requires:       (gstreamer1-plugins-good or gstreamer-plugins-good)
+Recommends:     (webkitgtk6.0 or libwebkitgtk-6_0-4)
+Recommends:     (mpv-libs or libmpv2)
+Recommends:     (gstreamer1-plugin-libav or gstreamer-plugins-libav)
+Suggests:       (ffmpeg-free or ffmpeg)
+
+%description
+Lingram is a Telegram client built to be used entirely with a keyboard and
+the Orca screen reader. Every control can be reached with the keyboard,
+every control has a name Orca reads, and every change you need to know about
+is spoken.
+
+It offers messages, groups, channels and forum topics, voice and video calls
+with the verification emoji read out, up to ten accounts signed in at once,
+and shortcuts that can all be changed, in English and Turkish.
+
+%install
+release=%{_sourcedir}/@NAME@
+install -d %{buildroot}/usr/lib/lingram %{buildroot}/usr/bin
+cp -P "$release"/lingram "$release"/libtdjson.so* "$release"/libntgcalls.so %{buildroot}/usr/lib/lingram/
+ln -s ../lib/lingram/lingram %{buildroot}/usr/bin/lingram
+cp -R "$release"/share %{buildroot}/usr/
+install -d %{buildroot}/usr/share/licenses/lingram/ntgcalls %{buildroot}/usr/share/doc/lingram
+install -m 0644 "$release"/LICENSE %{buildroot}/usr/share/licenses/lingram/
+install -m 0644 "$release"/licenses/ntgcalls/* %{buildroot}/usr/share/licenses/lingram/ntgcalls/
+install -m 0644 "$release"/README.md "$release"/CHANGELOG.md %{buildroot}/usr/share/doc/lingram/
+
+%files
+/usr/bin/lingram
+/usr/lib/lingram
+/usr/share/applications/dev.lingram.Lingram.desktop
+/usr/share/icons/hicolor/scalable/apps/dev.lingram.Lingram.svg
+/usr/share/metainfo/dev.lingram.Lingram.metainfo.xml
+%license /usr/share/licenses/lingram
+%doc /usr/share/doc/lingram

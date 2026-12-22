@@ -774,83 +774,67 @@ mod tests {
         }
     }
 
+    /// Every combination of what is known when a client reports `Closed`.
+    ///
     /// The reported bug: adding a second account, using it, and quitting lost
     /// it entirely — every client reports `Closed` at shutdown, and that was
     /// read as a sign-out, which forgets the account *and deletes its
     /// database directory*.
-    #[test]
-    fn shutting_down_is_never_a_sign_out() {
-        assert!(!closed_is_sign_out(ClientClosed {
-            app_shutting_down: true,
-            ..Default::default()
-        }));
-        // Even a client that really was logging out when the app stopped is
-        // left alone: the next start reads TDLib's own state.
-        assert!(!closed_is_sign_out(ClientClosed {
-            app_shutting_down: true,
-            logged_out: true,
-            ..Default::default()
-        }));
-    }
-
+    ///
     /// The QR step is left through `logOut`, which reports the same
     /// `LoggingOut` a sign-out does. Read as one, it deleted the slot's
     /// database, removed a slot being added, switched to another account and
     /// said "signed out" of an account nobody had signed in to.
     #[test]
-    fn a_restarted_sign_in_is_not_a_sign_out() {
-        let restart = ClientClosed {
-            restarting_sign_in: true,
-            logged_out: true,
-            ..Default::default()
-        };
-        assert_eq!(after_close(restart), AfterClose::RestartSignIn);
-        assert!(!closed_is_sign_out(restart));
-    }
-
-    /// A real sign-out is still one with no restart pending.
-    #[test]
-    fn a_sign_out_is_still_a_sign_out_beside_the_restart() {
-        let sign_out = ClientClosed {
-            logged_out: true,
-            ..Default::default()
-        };
-        assert_eq!(after_close(sign_out), AfterClose::SignedOut);
-    }
-
-    /// Quitting mid-restart leaves the restart to the next launch, where
-    /// TDLib finishes the log-out; a slot being removed is the removal's.
-    #[test]
-    fn a_restart_closed_by_someone_else_is_left_to_them() {
-        for context in [
-            ClientClosed {
-                app_shutting_down: true,
-                restarting_sign_in: true,
-                logged_out: true,
-                ..Default::default()
-            },
-            ClientClosed {
-                deliberately_closing: true,
-                restarting_sign_in: true,
-                logged_out: true,
-                ..Default::default()
-            },
-        ] {
-            assert_eq!(after_close(context), AfterClose::Nothing, "{context:?}");
+    fn only_a_log_out_with_nobody_else_closing_ends_a_session() {
+        use AfterClose::{Nothing, RestartSignIn, SignedOut};
+        // (app shutting down, deliberately closing, restarting sign-in,
+        //  logged out) -> what follows
+        let table = [
+            // A close with no logging-out state before it is TDLib stopping,
+            // not the user leaving; the account keeps its database. The
+            // restart needs the same positive evidence a sign-out does: its
+            // directory is not emptied on the strength of a pending flag.
+            ((false, false, false, false), Nothing),
+            ((false, false, true, false), Nothing),
+            // A real sign-out is still one with no restart pending.
+            ((false, false, false, true), SignedOut),
+            ((false, false, true, true), RestartSignIn),
+            // A client this app is retiring is never a sign-out, and a slot
+            // being removed mid-restart is the removal's.
+            ((false, true, false, false), Nothing),
+            ((false, true, true, false), Nothing),
+            ((false, true, false, true), Nothing),
+            ((false, true, true, true), Nothing),
+            // Shutting down is never a sign-out. Even a client that really
+            // was logging out when the app stopped is left alone: the next
+            // start reads TDLib's own state. Quitting mid-restart leaves the
+            // restart to the next launch, where TDLib finishes the log-out.
+            ((true, false, false, false), Nothing),
+            ((true, false, true, false), Nothing),
+            ((true, false, false, true), Nothing),
+            ((true, false, true, true), Nothing),
+            ((true, true, false, false), Nothing),
+            ((true, true, true, false), Nothing),
+            ((true, true, false, true), Nothing),
+            ((true, true, true, true), Nothing),
+        ];
+        for ((app_shutting_down, deliberately_closing, restarting_sign_in, logged_out), then) in
+            table
+        {
+            let context = ClientClosed {
+                app_shutting_down,
+                deliberately_closing,
+                restarting_sign_in,
+                logged_out,
+            };
+            assert_eq!(after_close(context), then, "{context:?}");
+            assert_eq!(
+                closed_is_sign_out(context),
+                then == SignedOut,
+                "{context:?}"
+            );
         }
-    }
-
-    /// The restart needs the same positive evidence a sign-out does: a
-    /// client that closed without logging out has not started anything over,
-    /// and its directory is not emptied on the strength of a pending flag.
-    #[test]
-    fn a_bare_close_during_a_restart_is_nothing() {
-        let bare = ClientClosed {
-            restarting_sign_in: true,
-            ..Default::default()
-        };
-        assert_eq!(after_close(bare), AfterClose::Nothing);
-        assert_eq!(after_close(ClientClosed::default()), AfterClose::Nothing);
     }
 
     #[test]
@@ -946,30 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn a_client_this_app_is_retiring_is_never_a_sign_out() {
-        assert!(!closed_is_sign_out(ClientClosed {
-            deliberately_closing: true,
-            logged_out: true,
-            ..Default::default()
-        }));
-    }
-
-    /// A close with no logging-out state before it is TDLib stopping, not the
-    /// user leaving; the account keeps its database.
-    #[test]
-    fn a_bare_close_is_not_a_sign_out() {
-        assert!(!closed_is_sign_out(ClientClosed::default()));
-    }
-
-    #[test]
-    fn logging_out_while_the_app_runs_is_a_sign_out() {
-        assert!(closed_is_sign_out(ClientClosed {
-            logged_out: true,
-            ..Default::default()
-        }));
-    }
-
-    #[test]
     fn a_fresh_installation_has_exactly_one_empty_slot() {
         let accounts = reconcile(Vec::new(), &[]);
         assert_eq!(accounts, vec![AccountRecord::new(0)]);
@@ -1023,7 +983,6 @@ mod tests {
     #[test]
     fn a_removed_account_number_is_not_handed_out_again() {
         let dir = temp_dir("recycle");
-        std::fs::create_dir_all(&dir).expect("scratch");
         {
             let mut registry = Registry::load(&dir);
             let first = registry.accounts()[0].id;
@@ -1031,14 +990,14 @@ mod tests {
             assert_ne!(first, second);
             registry.remove(second).expect("retire");
             let third = registry.add().expect("third slot").id;
-            assert_ne!(third, second, "a removed id came back");
+            assert_eq!(third, second + 1, "a removed id came back");
         }
         // And it survives a restart, which is the case `max(surviving)` got
         // wrong even when the same process would have got it right.
         {
             let mut registry = Registry::load(&dir);
             let fourth = registry.add().expect("fourth slot").id;
-            assert!(fourth >= 3, "next id went backwards to {fourth}");
+            assert_eq!(fourth, 3, "the next id after a restart");
         }
     }
 
@@ -1047,7 +1006,6 @@ mod tests {
     #[test]
     fn a_set_aside_database_is_kept_and_never_adopted() {
         let dir = temp_dir("set-aside");
-        std::fs::create_dir_all(&dir).expect("scratch");
         let registry = Registry::load(&dir);
         let path = registry.directory_for(3);
         for round in 1..=2 {
@@ -1067,15 +1025,54 @@ mod tests {
         assert!(session_directories(&dir).is_empty());
     }
 
+    /// A retired database left behind is deleted at the next start; a file
+    /// of the same name, an account's database and a set-aside one are not.
+    #[test]
+    fn the_sweep_deletes_only_retired_databases() {
+        let dir = temp_dir("sweep");
+        let registry = Registry::load(&dir);
+        std::fs::create_dir_all(dir.join("removed-1").join("db")).expect("retired dir");
+        std::fs::write(dir.join("removed-note"), b"x").expect("a file");
+        std::fs::create_dir_all(registry.directory_for(0)).expect("account dir");
+        std::fs::create_dir_all(dir.join("0.set-aside")).expect("set-aside dir");
+        registry.sweep_retired();
+        assert!(!dir.join("removed-1").exists());
+        assert!(dir.join("removed-note").exists());
+        assert!(registry.directory_for(0).exists());
+        assert!(dir.join("0.set-aside").exists());
+    }
+
+    /// A rename that fails for any reason but a name taken in the meantime
+    /// says why, rather than trying every other name.
+    #[test]
+    fn a_rename_that_fails_for_another_reason_says_why() {
+        let dir = temp_dir("rename-error");
+        let registry = Registry::load(&dir);
+        let refused = registry
+            .rename_to_free_name(&dir.join("missing"), ["free".to_owned()].into_iter())
+            .expect_err("nothing to rename");
+        assert_eq!(refused.kind(), std::io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn set_aside_names_count_up_from_the_first_free_one() {
         assert_eq!(
             set_aside_names(3).take(3).collect::<Vec<_>>(),
             ["3.set-aside", "3.set-aside-2", "3.set-aside-3"]
         );
+        // A retired name is swept (`removed-`), never adopted as an account
+        // (not a number), and never one already used.
+        let retired: Vec<String> = retired_names(3, 17).take(3).collect();
+        for name in &retired {
+            assert!(name.starts_with("removed-"), "{name}");
+            assert_eq!(account_number(name), None, "{name}");
+        }
         assert_eq!(
-            retired_names(3, 17).take(2).collect::<Vec<_>>(),
-            ["removed-3-17", "removed-3-17-2"]
+            retired
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            retired.len()
         );
     }
 
@@ -1111,7 +1108,13 @@ mod tests {
         let retired = registry
             .rename_to_free_name(&path, retired_names(0, 0))
             .expect("retired");
-        assert_eq!(retired, dir.join("removed-0-0-2"));
+        assert_ne!(retired, orphan);
+        assert!(retired.is_dir());
+        let name = retired
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a name");
+        assert!(name.starts_with("removed-"), "{name}");
         assert_eq!(
             std::fs::read(orphan.join("td.binlog")).expect("kept"),
             b"old"
@@ -1171,6 +1174,40 @@ mod tests {
         );
     }
 
+    /// An id the registry does not know is not removed, even with accounts
+    /// to spare: nothing is retired and the registry stays as it was.
+    #[test]
+    fn an_unknown_account_is_not_removed() {
+        let dir = temp_dir("remove-unknown");
+        std::fs::create_dir_all(dir.join("0")).expect("account dir");
+        std::fs::create_dir_all(dir.join("1")).expect("account dir");
+        let mut registry = Registry::load(&dir);
+        assert_eq!(registry.remove(7).expect("nothing to do"), None);
+        assert_eq!(registry.len(), 2);
+        assert!(registry.directory_for(0).is_dir() && registry.directory_for(1).is_dir());
+    }
+
+    /// A database directory that cannot even be looked at is not one that
+    /// is already gone: retiring it reports the failure instead of letting
+    /// the account be dropped with its data still in place.
+    #[test]
+    fn a_directory_that_cannot_be_looked_at_is_not_taken_for_gone() {
+        let dir = temp_dir("retire-unreadable");
+        std::fs::create_dir_all(dir.join("0")).expect("account dir");
+        std::fs::create_dir_all(dir.join("1")).expect("account dir");
+        let registry = Registry::load(&dir);
+        let data = dir.join("data");
+        let blocked = Registry {
+            data_dir: data.clone(),
+            ..registry
+        };
+        std::fs::write(&data, b"").expect("a file where the data directory is");
+        let error = blocked
+            .retire_directory(1)
+            .expect_err("taken for a directory already gone");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
     #[test]
     fn an_add_error_says_what_went_wrong() {
         use std::error::Error as _;
@@ -1194,7 +1231,6 @@ mod tests {
     #[test]
     fn a_retired_directory_cannot_be_adopted() {
         let dir = temp_dir("retire");
-        std::fs::create_dir_all(&dir).expect("scratch");
         let registry = Registry::load(&dir);
         let path = registry.directory_for(0);
         std::fs::create_dir_all(&path).expect("account dir");
@@ -1372,5 +1408,33 @@ mod tests {
         let mut registry = Registry::load(&dir);
         assert!(!registry.set_active(9));
         assert_eq!(registry.active(), 0);
+    }
+
+    /// An identity is written, and the registry saved, only when something
+    /// in it changed: the same name, number and account again is no change.
+    #[test]
+    fn an_identity_is_written_only_when_something_in_it_changed() {
+        let dir = temp_dir("identity");
+        let mut registry = Registry::load(&dir);
+        assert!(!registry.get(0).expect("the first slot").is_authorized());
+        assert!(registry.set_identity(0, 4242, "Ada", "+15550100"));
+        assert!(registry.get(0).expect("the first slot").is_authorized());
+        assert!(!registry.set_identity(0, 4242, "Ada", "+15550100"));
+        assert!(registry.set_identity(0, 4243, "Ada", "+15550100"));
+        assert!(registry.set_identity(0, 4243, "Ada L.", "+15550100"));
+        assert!(registry.set_identity(0, 4243, "Ada L.", "+15550101"));
+        assert!(!registry.set_identity(7, 1, "Nobody", ""));
+    }
+
+    #[test]
+    fn a_known_account_becomes_the_active_one_and_stays_so_on_disk() {
+        let dir = temp_dir("switch");
+        let mut registry = Registry::load(&dir);
+        assert!(!registry.is_empty());
+        let second = registry.add().expect("a second slot").id;
+        std::fs::create_dir_all(registry.directory_for(0)).expect("session dir");
+        assert!(registry.set_active(second));
+        assert_eq!(registry.active(), second);
+        assert_eq!(Registry::load(&dir).active(), second);
     }
 }

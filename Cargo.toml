@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 # The toolchain the workspace is built and tested with on the development
 # machine; CI runs the newest stable. An older one is refused by name instead
@@ -90,3 +90,10 @@ opt-level = 2
 inherits = "release"
 debug = 1
 strip = "none"
+
+# Mutation testing (`cargo mutants`, configured in `.cargo/mutants.toml`)
+# rebuilds the tests once per mutant. Without debug information each of those
+# builds is much faster, and a mutant's failing test needs no debugger.
+[profile.mutants]
+inherits = "test"
+debug = "none"

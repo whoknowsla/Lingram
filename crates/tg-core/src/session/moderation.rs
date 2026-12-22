@@ -139,15 +139,9 @@ impl Session {
         action: crate::join_requests::JoinRequestAction,
     ) -> crate::join_requests::JoinRequestOutcome {
         use crate::join_requests::{JoinRequestAction, JoinRequestOutcome};
-        let approve = action == JoinRequestAction::Approve;
         let answered = self
             .handle
-            .send_raw(json!({
-                "@type": "processChatJoinRequest",
-                "chat_id": chat_id,
-                "user_id": user_id,
-                "approve": approve,
-            }))
+            .send_raw(process_join_request(chat_id, user_id, action))
             .await;
         if let Err(error) = answered {
             return JoinRequestOutcome::Failed(error.to_string());
@@ -501,9 +495,64 @@ pub struct ChatAdministrator {
     pub can_be_edited: bool,
 }
 
+/// The request answering one join request: approved only when approving;
+/// declining, with or without the ban that follows, declines it.
+fn process_join_request(
+    chat_id: ChatId,
+    user_id: UserId,
+    action: crate::join_requests::JoinRequestAction,
+) -> Value {
+    json!({
+        "@type": "processChatJoinRequest",
+        "chat_id": chat_id,
+        "user_id": user_id,
+        "approve": action == crate::join_requests::JoinRequestAction::Approve,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_approving_approves_a_join_request() {
+        use crate::join_requests::JoinRequestAction;
+        for (action, approve) in [
+            (JoinRequestAction::Approve, true),
+            (JoinRequestAction::Decline, false),
+            (JoinRequestAction::DeclineAndBan, false),
+        ] {
+            let request = process_join_request(-100, 7, action);
+            assert_eq!(request["approve"], approve, "{action:?}");
+            assert_eq!(
+                (request["chat_id"].as_i64(), request["user_id"].as_i64()),
+                (Some(-100), Some(7))
+            );
+        }
+    }
+
+    /// A request that never reached Telegram is never reported as
+    /// answered: an administrator told "approved" would not look again.
+    #[test]
+    fn an_unanswered_join_request_is_reported_as_failed() {
+        use crate::join_requests::{JoinRequestAction, JoinRequestOutcome};
+        let session = Session::refusing();
+        for action in [
+            JoinRequestAction::Approve,
+            JoinRequestAction::Decline,
+            JoinRequestAction::DeclineAndBan,
+        ] {
+            let outcome = crate::test_support::block_on(
+                session.answer_join_request(-100, 7, action),
+                std::time::Duration::from_secs(5),
+            )
+            .expect("a refusal answers at once");
+            assert!(
+                matches!(outcome, JoinRequestOutcome::Failed(_)),
+                "{action:?}: {outcome:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_status_tdlib_sent_is_read_as_one() {

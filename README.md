@@ -12,10 +12,14 @@ through Telegram's own client library, [TDLib](https://core.telegram.org/tdlib).
 
 ## Project status
 
-Lingram is in active development. The current version is 0.1.0, and no
-release has been published yet, so for now it is built from source. What it
-does not do yet is listed on the User Guide's
-[Limitations](docs/user-guide/limitations.md) page.
+Lingram has stable releases, numbered with
+[Semantic Versioning](https://semver.org/), for Linux on x86_64 and aarch64
+(64-bit ARM). Each one is published on the project's GitHub
+[Releases page](https://github.com/whoknowsla/Lingram/releases) as an install
+script, a Flatpak, deb and rpm packages and an archive. What changed in each
+version is in [CHANGELOG.md](CHANGELOG.md). Development
+continues on `main`. What Lingram does not do yet is listed on the User
+Guide's [Limitations](docs/user-guide/limitations.md) page.
 
 The project's checks run in GitHub Actions on every change to `main`:
 format, Clippy and the test suite; an accessibility check of the running
@@ -64,12 +68,38 @@ Lingram and Orca work together, and
 [Keyboard shortcuts](docs/user-guide/keyboard-shortcuts.md) lists every key
 and how to change it.
 
+## Installing
+
+On Debian 13, Ubuntu 24.04, Fedora 40, openSUSE Leap 16, Arch Linux or newer,
+one command installs Lingram in your home folder and adds it to your
+application menu. It checks the download, and asks before it installs any
+system library with `sudo`:
+
+```sh
+curl -fsSL https://github.com/whoknowsla/Lingram/releases/latest/download/install.sh | sh
+```
+
+Run it again to update. To remove Lingram, end the command with
+`sh -s -- --uninstall` instead of `sh`. On any distribution with Flatpak, including older ones, install the
+Flatpak, which updates with your other Flatpak applications:
+
+```sh
+flatpak install --user --from https://whoknowsla.github.io/Lingram/lingram.flatpakref
+```
+
+Each release also has deb and rpm packages and a plain archive.
+[Installation](docs/user-guide/installation.md) describes every form, how to
+check a download, and how to update and remove each.
+
 ## Requirements
 
-- Linux. Release archives are built for x86_64; calls need x86_64 as well,
-  unless you build the call library for your processor yourself.
-- GTK 4.14, libadwaita 1.5 and GStreamer 1.20 (with its base and good
-  plugins), or newer.
+The Flatpak needs only Linux and Flatpak; everything else is inside it. The
+other forms, and a copy you build yourself, need:
+
+- Linux on x86_64 or aarch64, with the GNU C library 2.39 or newer.
+- GTK 4.14, libadwaita 1.5, GStreamer 1.20 (with its base and good plugins)
+  and OpenSSL 3, or newer. The install script and the packages install
+  them.
 - A Secret Service password store such as GNOME Keyring or KWallet, for the
   database encryption key, and a notification server.
 - Optional: WebKitGTK 6.0 for payment pages, mini apps and Instant View
@@ -77,7 +107,7 @@ and how to change it.
   sharing your screen in a video chat.
 
 [Installation](docs/user-guide/installation.md) gives the details, including
-the package names for Debian, Ubuntu and Arch Linux.
+the package names for Debian, Ubuntu, Fedora, Arch Linux and openSUSE.
 
 ## Building from source
 
@@ -111,8 +141,8 @@ Linux, are in the developer documentation's
    `.github/workflows/release.yml`; check it out before running CMake to
    build exactly that.
 
-3. For calls, install the pinned NTgCalls library (Linux x86_64 only). The
-   script checks the download's SHA-256 before installing it:
+3. For calls, install the pinned NTgCalls library, for x86_64 or aarch64.
+   The script checks the download's SHA-256 before installing it:
 
    ```sh
    scripts/setup-ntgcalls.sh
@@ -181,6 +211,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/check-atspi.sh            # interface changes; needs Xvfb
 python3 scripts/check-docs.py     # documentation changes
+python3 scripts/version.py check  # CHANGELOG.md or version changes
 ```
 
 Automated checks cannot hear what Orca says. An interface change is finished

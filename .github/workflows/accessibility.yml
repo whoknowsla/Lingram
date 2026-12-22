@@ -93,15 +93,26 @@ jobs:
       - name: Check AT-SPI tree
         run: scripts/check-atspi.sh
 
-      # The row helpers' role and activation rules, which `cargo test` skips
-      # because they need a display (`#[ignore]`); `process_globals::with_gtk`
-      # runs them on one GTK thread, so they can run together. A filter that
-      # matches nothing passes in libtest, so the step also requires that at
-      # least one test ran: a renamed module must fail here, not go quiet.
-      - name: Widget role tests on a display
+      # The tests that need a display (`#[ignore]`, so `cargo test` skips
+      # them): the row helpers' roles and activation, focus and menus, the
+      # conversation view's focus memory, windows and views freed when
+      # closed, the key-event chord, and the call window's device menu.
+      # `process_globals::with_gtk` runs them on one GTK thread, so they can
+      # run together. Left out, because CI does not have what they need:
+      # the probes and measurements (`measure_*`, `probe_*`,
+      # `installed_libmpv_*`: real call devices, NTgCalls, libmpv), and the
+      # web engine tests (`webkit::`, `web_window::live_tests`: WebKitGTK
+      # 6.0, a large install). docs/developer/testing.md lists the local
+      # command that runs those too. A skip that matches nothing is silent
+      # in libtest, so the step also requires that exactly the expected
+      # number ran: a renamed or new display test must change it here, not
+      # go unnoticed.
+      - name: Display tests
         run: |
           set -euo pipefail
-          log="$RUNNER_TEMP/widget-tests.log"
-          xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored widgets:: | tee "$log"
+          log="$RUNNER_TEMP/display-tests.log"
+          xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored \
+            --skip measure_ --skip probe_ --skip installed_libmpv \
+            --skip webkit:: --skip web_window::live_tests | tee "$log"
           passed="$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log" | awk '{ total += $1 } END { print total + 0 }')"
-          test "$passed" -gt 0 || { echo '::error::no test matched the widgets filter, so nothing was checked'; exit 1; }
+          test "$passed" -eq 17 || { echo "::error::expected 17 display tests to pass, $passed did; update the count when a display test is added or removed"; exit 1; }

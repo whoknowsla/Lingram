@@ -202,17 +202,25 @@ fn wire_submenu_return(popover: &gtk::PopoverMenu) {
         let Some(menu) = menu.upgrade() else {
             return gtk::glib::Propagation::Proceed;
         };
-        let modifiers = gtk::gdk::ModifierType::CONTROL_MASK
-            | gtk::gdk::ModifierType::ALT_MASK
-            | gtk::gdk::ModifierType::SHIFT_MASK;
-        let back = is_back_key(key, menu.direction()) && !state.intersects(modifiers);
-        if back && return_from_submenu(&menu) {
+        if goes_back(key, state, menu.direction()) && return_from_submenu(&menu) {
             gtk::glib::Propagation::Stop
         } else {
             gtk::glib::Propagation::Proceed
         }
     });
     popover.add_controller(keys);
+}
+
+/// A back key with Control, Alt and Shift all released: Shift+Left and the
+/// rest belong to whoever binds them.
+fn goes_back(
+    key: gtk::gdk::Key,
+    state: gtk::gdk::ModifierType,
+    direction: gtk::TextDirection,
+) -> bool {
+    use gtk::gdk::ModifierType;
+    let held = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SHIFT_MASK;
+    is_back_key(key, direction) && !state.intersects(held)
 }
 
 /// Escape, or the arrow pointing back the way a submenu slid in.
@@ -382,16 +390,7 @@ pub fn is_context_menu_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) ->
 mod tests {
     use super::*;
 
-    fn popover_of(parent: &gtk::Widget) -> gtk::PopoverMenu {
-        let mut child = parent.first_child();
-        while let Some(current) = child {
-            if let Some(popover) = current.downcast_ref::<gtk::PopoverMenu>() {
-                return popover.clone();
-            }
-            child = current.next_sibling();
-        }
-        panic!("the menu should be parented to the list it was opened from");
-    }
+    use crate::test_support::{list_window, popover_of};
 
     /// Counts the focusable widgets of each kind in the popover: the scroller
     /// that must not take focus, and the items that must.
@@ -428,31 +427,13 @@ mod tests {
     }
 
     fn a_menu_keeps_its_scroller_out_of_the_focus_chain_on_gtk() {
-        let window = gtk::Window::new();
-        let list = gtk::ListBox::new();
-        let row = gtk::ListBoxRow::new();
-        row.set_child(Some(&gtk::Label::new(Some("Grace"))));
-        list.append(&row);
-        window.set_child(Some(&list));
-
-        present(
-            &list,
-            Anchor::Widget(row.upcast_ref()),
-            vec![MenuLine::Item(MenuItem {
-                id: "open-chat".to_owned(),
-                label: "Open chat".to_owned(),
-                accelerator: None,
-            })],
-            "Actions for Grace",
-            |_| {},
-            || {},
-        );
-
-        let popover = popover_of(list.upcast_ref());
+        let (window, list, rows) = list_window(&["Grace"]);
+        let popover = crate::test_support::open_one_item_menu(&list, &rows[0]);
         let (scrollers, items) = focusable(&popover);
         assert_eq!(scrollers, 0, "the popover's scroller must not take focus");
         assert_eq!(items, 1, "the one menu item must still take focus");
-        popover.popdown();
+        crate::test_support::close_menu(&popover);
+        window.destroy();
     }
 
     fn item(id: &str, label: &str) -> MenuLine {
@@ -483,7 +464,9 @@ mod tests {
     /// GTK leaves a sliding submenu only from its title row, and its Escape
     /// closes the whole menu. Going back from any of the submenu's items has
     /// to land on the entry it was opened from, with the menu still open.
-    /// The arrows are GTK's own `move-focus` bindings, emitted directly.
+    /// The arrows that move between items are GTK's own `move-focus`
+    /// bindings, emitted directly; the keys that go back are sent to the
+    /// menu's own key controller, in process.
     #[test]
     #[ignore = "requires a display"]
     fn leaving_a_submenu_goes_back_one_level() {
@@ -491,17 +474,12 @@ mod tests {
     }
 
     fn leaving_a_submenu_goes_back_one_level_on_gtk() {
-        let window = gtk::Window::new();
-        let list = gtk::ListBox::new();
-        let row = gtk::ListBoxRow::new();
-        row.set_child(Some(&gtk::Label::new(Some("Grace"))));
-        list.append(&row);
-        window.set_child(Some(&list));
-        window.present();
-
+        use crate::test_support::{capture_keys, press};
+        use gtk::gdk::{Key, ModifierType};
+        let (window, list, rows) = list_window(&["Grace"]);
         present(
             &list,
-            Anchor::Widget(row.upcast_ref()),
+            Anchor::Widget(rows[0].upcast_ref()),
             vec![
                 item("archive", "Archive"),
                 MenuLine::Separator,
@@ -520,10 +498,7 @@ mod tests {
         let popover = popover_of(list.upcast_ref());
         let context = glib::MainContext::default();
         let settle = |done: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !done() && std::time::Instant::now() < deadline {
-                context.iteration(false);
-            }
+            crate::test_support::pump_until(&context, std::time::Duration::from_secs(5), done);
         };
         settle(&|| popover.is_mapped() && GtkWindowExt::focus(&window).is_some());
         let focused = || {
@@ -537,7 +512,18 @@ mod tests {
             while context.iteration(false) {}
         };
 
+        let keys = capture_keys(&popover);
+        let back_on_call = || {
+            assert_eq!(popover.visible_submenu().as_deref(), Some("main"));
+            assert!(focused().starts_with("Call"), "{}", focused());
+            assert!(popover.is_visible(), "going back must not close the menu");
+        };
+
         assert!(!return_from_submenu(&popover), "nothing to leave yet");
+        assert!(
+            !press(&keys, Key::Left, ModifierType::empty()),
+            "Left in the top menu is GTK's"
+        );
         step(gtk::DirectionType::Down);
         assert!(focused().starts_with("Call"), "{}", focused());
         step(gtk::DirectionType::Right);
@@ -545,11 +531,84 @@ mod tests {
         step(gtk::DirectionType::Down);
         assert_eq!(focused(), "Voice call");
 
-        assert!(return_from_submenu(&popover));
-        assert_eq!(popover.visible_submenu().as_deref(), Some("main"));
-        assert!(focused().starts_with("Call"), "{}", focused());
-        assert!(popover.is_visible(), "going back must not close the menu");
-        popover.popdown();
+        assert!(
+            !press(&keys, Key::Left, ModifierType::SHIFT_MASK),
+            "Shift+Left is not a way back"
+        );
+        assert_eq!(popover.visible_submenu().as_deref(), Some("Call"));
+        assert!(press(&keys, Key::Escape, ModifierType::empty()));
+        back_on_call();
+
+        // In again, wherever GTK puts focus inside the submenu, and out with
+        // Left this time.
+        step(gtk::DirectionType::Right);
+        assert_eq!(popover.visible_submenu().as_deref(), Some("Call"));
+        assert!(press(&keys, Key::Left, ModifierType::empty()));
+        back_on_call();
+        crate::test_support::close_menu(&popover);
+        window.destroy();
+    }
+
+    /// A secondary click moves focus and the selection to the row under the
+    /// pointer before the menu opens, so the menu, the selection and the row
+    /// the screen reader last named are one row; a click below the last row
+    /// opens nothing. The click is the gesture's own `pressed` signal,
+    /// emitted in process.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_secondary_click_opens_the_menu_of_the_row_under_it() {
+        crate::process_globals::with_gtk(|| {
+            let (window, list, rows) = list_window(&["Ann", "Bob", "Cy"]);
+            let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
+            wire_list_context_menu(&list, {
+                let opened = Rc::clone(&opened);
+                move |at| opened.borrow_mut().push(at)
+            });
+            let context = glib::MainContext::default();
+            crate::test_support::pump_until(&context, std::time::Duration::from_secs(5), || {
+                rows[2].height() > 0
+            });
+            let controllers = list.observe_controllers();
+            let click = (0..controllers.n_items())
+                .filter_map(|index| controllers.item(index).and_downcast::<gtk::GestureClick>())
+                .find(|click| click.button() == gtk::gdk::BUTTON_SECONDARY)
+                .expect("the list's secondary-click gesture");
+            let bounds = rows[1].compute_bounds(&list).expect("Bob is laid out");
+            let middle = f64::from(bounds.y() + bounds.height() / 2.0);
+
+            click.emit_by_name::<()>("pressed", &[&1i32, &10.0f64, &middle]);
+            assert_eq!(opened.borrow().as_slice(), [Some((10.0, middle))]);
+            assert_eq!(list.selected_row().as_ref(), Some(&rows[1]));
+            assert_eq!(
+                GtkWindowExt::focus(&window).as_ref(),
+                Some(rows[1].upcast_ref::<gtk::Widget>())
+            );
+
+            let below = f64::from(list.height()) + 50.0;
+            click.emit_by_name::<()>("pressed", &[&1i32, &10.0f64, &below]);
+            assert_eq!(opened.borrow().len(), 1, "a click on no row opens nothing");
+            assert_eq!(list.selected_row().as_ref(), Some(&rows[1]));
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_held_modifier_is_not_a_way_back() {
+        use gtk::gdk::{Key, ModifierType};
+        use gtk::TextDirection::Ltr;
+        assert!(goes_back(Key::Left, ModifierType::empty(), Ltr));
+        assert!(goes_back(Key::Escape, ModifierType::empty(), Ltr));
+        // Caps Lock is a state, not a modifier.
+        assert!(goes_back(Key::Left, ModifierType::LOCK_MASK, Ltr));
+        for held in [
+            ModifierType::SHIFT_MASK,
+            ModifierType::CONTROL_MASK,
+            ModifierType::ALT_MASK,
+        ] {
+            assert!(!goes_back(Key::Left, held, Ltr), "{held:?}");
+            assert!(!goes_back(Key::Escape, held, Ltr), "{held:?}");
+        }
+        assert!(!goes_back(Key::Right, ModifierType::empty(), Ltr));
     }
 
     #[test]

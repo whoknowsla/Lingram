@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Lingram's application icon: a message bubble that speaks. Drawn for
+       this project; 128 px grid, safe area 8 px. -->
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f6fb3"/>
+      <stop offset="1" stop-color="#1c4f86"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="12" width="112" height="108" rx="24" fill="#163f6b"/>
+  <rect x="8" y="8" width="112" height="108" rx="24" fill="url(#base)"/>
+  <path d="M30 34 h52 a12 12 0 0 1 12 12 v26 a12 12 0 0 1 -12 12 h-30 l-14 12 v-12 h-8 a12 12 0 0 1 -12 -12 v-26 a12 12 0 0 1 12 -12 z"
+        fill="#ffffff"/>
+  <g fill="none" stroke="#2f6fb3" stroke-width="6" stroke-linecap="round">
+    <path d="M38 50 v18"/>
+    <path d="M50 44 v30"/>
+    <path d="M62 52 v14"/>
+    <path d="M74 47 v24"/>
+  </g>
+  <g fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round">
+    <path d="M100 48 a16 16 0 0 1 0 22"/>
+    <path d="M108 40 a28 28 0 0 1 0 38" opacity="0.7"/>
+  </g>
+</svg>

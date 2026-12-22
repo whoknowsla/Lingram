@@ -115,22 +115,11 @@ pub fn member_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::UserPresence;
 
     fn user(id: UserId, first: &str, kind: UserKind) -> User {
         User {
-            is_contact: false,
-            is_mutual_contact: false,
-            reads_all_group_messages: false,
-            id,
-            first_name: first.to_owned(),
-            last_name: String::new(),
-            phone_number: String::new(),
-            usernames: Vec::new(),
             kind,
-            is_online: false,
-            presence: UserPresence::Unknown,
-            is_premium: false,
+            ..crate::types::test_user(id, first, "")
         }
     }
 

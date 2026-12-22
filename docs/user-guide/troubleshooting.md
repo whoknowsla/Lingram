@@ -149,15 +149,17 @@ Voice messages always play through GStreamer.
 **Symptoms.** Starting a call says "Calling needs libntgcalls.so", or
 Settings > Calls shows **Call media unavailable**.
 
-Calls need the NTgCalls library, which is installed separately.
+Calls need the NTgCalls library. Every release includes it beside the
+`lingram` program, so for a release copy this means the library was removed
+or another copy is found first.
 
 1. Install the library:
-   - for a release copy, follow
-     [Adding call support to a release copy](installation.md#adding-call-support-to-a-release-copy);
+   - for a release copy, install Lingram again, as in
+     [Installation](installation.md), which puts the library back;
    - for a development copy built from the source folder, run
      `scripts/setup-ntgcalls.sh` in that folder. It downloads a checked
-     build of the library for Linux on x86_64 computers, and the development
-     copy finds it there;
+     build of the library for your processor, x86_64 or aarch64, and the
+     development copy finds it there;
    - anywhere else, put `libntgcalls.so` in `/usr/local/lib`, or start
      Lingram with the environment variable `LINGRAM_NTGCALLS_LIB` set to the
      library's full path.
@@ -261,7 +263,9 @@ Report bugs and ask questions in the project's issue tracker at
 
 Include:
 
-- Lingram's version, from Settings > About;
+- Lingram's version, from Settings > About, or printed by `lingram --version`
+  in a terminal (`flatpak run dev.lingram.Lingram --version` for the
+  Flatpak);
 - your Linux distribution and desktop, and whether it runs X11 or Wayland;
 - your Orca version, if the problem concerns speech;
 - what you did, step by step, with the keys you pressed;
