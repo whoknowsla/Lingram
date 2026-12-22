@@ -12,7 +12,7 @@ its release notes on GitHub.
 
 ## Unreleased
 
-## 1.0.0 - 2026-11-23
+## 1.0.0 - 2026-12-23
 
 First stable release of Lingram, a Telegram client for Linux built to be used
 entirely with a keyboard and the Orca screen reader. Every control can be
