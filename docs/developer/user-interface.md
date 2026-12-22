@@ -212,15 +212,17 @@ In the main window the regions run in this order:
    came from, when it has any;
 9. the **Attach** button, when the chat allows attachments;
 10. the **Emoji picker** button;
-11. the message box, or what stands in its place (the **Join discussion**,
-    **Unblock user** or **Unblock bot** button);
+11. the message box, or what stands in its place: the **Join discussion**,
+    **Unblock user** or **Unblock bot** button, or otherwise the read-only
+    field that says why the chat cannot be written in;
 12. the **Record voice message** button.
 
 A neighbour that does not exist in the current chat is skipped, and a `Tab`
 target must never be a hidden widget: `ChatView::composer_widget` returns
-`None` when a chat has no message box and nothing replaces it. Inline, a
-region with nothing after it in the conversation (a channel without a message
-box, say) sends `Tab` to the chat list, and `Shift+Tab` from the profile
+`None` when a chat has no message box and no button in its place, and
+`ChatView::restriction_widget` returns the read-only field only where it is
+shown. Inline, a region with nothing after it in the conversation (that field
+in a read-only channel, say) sends `Tab` to the chat list, and `Shift+Tab` from the profile
 picture button returns there; in split view nothing outside the conversation is
 a neighbour, so GTK cycles inside the conversation window. In the Settings tab the category list is
 one stop between the tab switcher and the page.

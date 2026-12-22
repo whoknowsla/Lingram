@@ -1859,6 +1859,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     .or_else(|| chat_view.attach_button_widget())
                     .or_else(|| chat_view.emoji_button_widget())
                     .or_else(|| chat_view.composer_widget())
+                    .or_else(|| chat_view.restriction_widget())
                     .or_else(|| leave())
             }
         },
@@ -1987,6 +1988,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     .attach_button_widget()
                     .or_else(|| chat_view.emoji_button_widget())
                     .or_else(|| chat_view.composer_widget())
+                    .or_else(|| chat_view.restriction_widget())
                     .or_else(|| leave())
             }
         },
@@ -2010,8 +2012,24 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     .or_else(|| chat_view.attach_button_widget())
                     .or_else(|| chat_view.emoji_button_widget())
                     .or_else(|| chat_view.composer_widget())
+                    .or_else(|| chat_view.restriction_widget())
                     .or_else(|| leave())
             }
+        },
+        {
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.history_focus_widget())
+        },
+    );
+
+    // The read-only field where the message box would be: the last stop of a
+    // conversation that cannot be written in, as the box and its buttons are
+    // of one that can.
+    focus::make_single_tab_stop(
+        &chat_view.restriction_field_widget(),
+        {
+            let leave = Rc::clone(&leave_conversation);
+            move || leave()
         },
         {
             let chat_view = Rc::downgrade(&chat_view);

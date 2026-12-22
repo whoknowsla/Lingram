@@ -12,6 +12,17 @@ its release notes on GitHub.
 
 ## Unreleased
 
+- Opening a channel or group you cannot write in no longer says so every
+  time. A read-only **Message** field stands where the message box would be
+  and gives the reason, so you find it when you press `Tab` to go and write.
+  Lingram still speaks up when the message box goes away in a chat you have
+  open.
+- Opening a post's comments no longer leads to an empty conversation where
+  you can neither read nor write. Lingram says
+  **Comments are not allowed on this post** and you stay on the post.
+- Comments that have none yet, in a discussion group you must join first, no
+  longer invite you to write before you have joined.
+
 ## 1.0.0 - 2026-11-23
 
 First stable release of Lingram, a Telegram client for Linux built to be used

@@ -2,7 +2,8 @@
 //!
 //! A read-only channel must not present a message box at all: an edit field
 //! that silently refuses everything typed into it is worse than no field,
-//! and a screen-reader user has no visual cue that it is inert.
+//! and a screen-reader user has no visual cue that it is inert. What stands
+//! in its place is a read-only field whose text is the reason.
 //!
 //! The rule: the chat-wide permissions apply to ordinary members, an
 //! administrator of a *broadcast channel* needs the explicit post right, and
@@ -209,6 +210,32 @@ pub fn discussion_join(
     } else {
         DiscussionJoin::Join
     })
+}
+
+/// Whether a channel post's comments are worth opening: they can be written
+/// in, or joined and then written in, or at least read. TDLib's
+/// `can_get_message_thread` answers none of that — it is also true of a
+/// discussion with no comments in a group that lets this user write none,
+/// and opening that one shows an empty conversation with nothing to do in it.
+pub fn discussion_opens(
+    rights: SendRights,
+    join: Option<DiscussionJoin>,
+    has_comments: bool,
+) -> bool {
+    rights.text || join.is_some() || has_comments
+}
+
+/// Whether to speak the reason a chat has no message box.
+///
+/// Not while the chat is `opening`: the reason stands where the
+/// message box would, and is read by whoever goes there to write. Spoken on
+/// every entry it only talks over the message being read. In a chat already
+/// open, the message box going away — or the reason changing — is something
+/// nothing else on screen would tell.
+pub fn restriction_is_news(opening: bool, previous: SendRights, now: SendRights) -> bool {
+    !opening
+        && now.restriction.is_some()
+        && (previous.text || previous.restriction != now.restriction)
 }
 
 /// What the attach menu may offer in this chat.
@@ -706,6 +733,58 @@ mod tests {
         ] {
             assert!(rights.any(), "{rights:?}");
         }
+    }
+
+    /// Opening a chat that cannot be written in says nothing about it: the
+    /// field in the message box's place is there to be read. A box that goes
+    /// while the chat is open is spoken, because nothing else would tell.
+    #[test]
+    fn a_restriction_is_spoken_only_when_it_arrives_in_an_open_chat() {
+        let refused = |restriction| SendRights {
+            text: false,
+            voice: false,
+            restriction: Some(restriction),
+        };
+        let writable = SendRights::default();
+        let channel = refused(SendRestriction::ChannelReadOnly);
+        let muted = refused(SendRestriction::GroupMuted);
+
+        for previous in [writable, channel, muted] {
+            for now in [writable, channel, muted] {
+                assert!(
+                    !restriction_is_news(true, previous, now),
+                    "{previous:?} {now:?}"
+                );
+            }
+        }
+        assert!(restriction_is_news(false, writable, muted));
+        assert!(restriction_is_news(false, channel, muted));
+        // Every chat update recomputes the rights; only a change is news.
+        assert!(!restriction_is_news(false, muted, muted));
+        assert!(!restriction_is_news(false, muted, writable));
+    }
+
+    /// Comments that can be neither read nor written are not opened: there
+    /// would be nothing in them but the way back out.
+    #[test]
+    fn comments_open_only_where_there_is_something_to_do_in_them() {
+        let writable = SendRights::default();
+        let refused = SendRights {
+            text: false,
+            voice: false,
+            restriction: Some(SendRestriction::GroupMuted),
+        };
+        assert!(!discussion_opens(refused, None, false));
+        // Reading is enough, and so is being able to join and then write.
+        assert!(discussion_opens(refused, None, true));
+        assert!(discussion_opens(refused, Some(DiscussionJoin::Join), false));
+        assert!(discussion_opens(
+            refused,
+            Some(DiscussionJoin::Request),
+            false
+        ));
+        // An empty discussion is where the first comment is written.
+        assert!(discussion_opens(writable, None, false));
     }
 
     /// Restricted and then gone is not a member: no composer, and a

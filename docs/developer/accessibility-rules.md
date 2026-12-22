@@ -167,7 +167,9 @@ rules are added or removed.
     focus would stop the key on nothing. `ChatView::composer_widget` returns
     the message box, or the **Join discussion**, **Unblock user** or
     **Unblock bot** button that replaces it, and `None` when there is none;
-    `attach_button_widget` and `emoji_button_widget` follow the same rule.
+    `restriction_widget` returns the read-only field that stands there
+    otherwise (rule 58). `attach_button_widget` and `emoji_button_widget`
+    follow the same rule.
     GTK's `grab_focus` succeeds on a hidden widget, so
     `focus::make_single_tab_stop` also refuses a neighbour that is not on
     screen and leaves the key to GTK's own chain. That only keeps a missed
@@ -480,16 +482,27 @@ rules are added or removed.
     unchanged menu is left alone, and a withdrawn menu returns focus to the
     message list.
 
-58. **A chat that refuses messages shows no message box.** An edit field that
-    silently discards text is worse than none. `apply_send_rights` hides the
-    composer, **Attach**, **Emoji picker** and the record button together, a
-    `Status` label states the reason from `tg_summary::send_restriction_reason`,
-    and the `Escape` ladder is told there is no composer. The decision is
+58. **A chat that refuses messages holds the reason where its message box
+    would be, and does not speak it on entry.** An edit field that silently
+    discards text is worse than none, and a sentence spoken every time a
+    channel is opened talks over the message being read. `apply_send_rights`
+    hides the composer, **Attach**, **Emoji picker** and the record button
+    together and shows a read-only `gtk::Entry` in their place: named
+    **Message** (or **Comment**) like the box it stands for, holding the
+    reason from `tg_summary::send_restriction_reason`, and a tab stop, so
+    whoever tabs there to write finds out why they cannot. It is an entry
+    rather than a text view because its text is always one line, which a
+    screen reader reads whole, and its name does not say "read only" because
+    Orca does. The reason is announced (`Info`) only when it arrives in a
+    chat that is already open, which nothing else would tell
+    (`tg_core::permissions::restriction_is_news`). The `Escape` ladder is
+    told there is no composer. The decision is
     `tg_core::permissions::send_rights`; `Store::send_rights` answers
     `SecretChatPending` or `SecretChatClosed` for a secret chat that is not
     ready and `Blocked` for a blocked person, before any chat permission is
     read. Where the **Join discussion** or unblock button takes the message
-    box's place, it is the composer's tab stop.
+    box's place, it is the composer's tab stop instead of the field, and the
+    reason is a `Status` label beside it: one stop, not two.
 
 59. **A secret chat's key exchange is spoken where the user already is.**
     There is no separate banner: `tg_summary::secret_chat_state_label` is the
@@ -508,10 +521,11 @@ rules are added or removed.
     the drop-down never reads "Off" while messages are being deleted.
 
 62. **Comments are a scope.** A channel post's comment count is part of its
-    one-row narration, with the visual comments label `Presentation`. Opening
-    comments first checks `messageProperties.can_get_message_thread`; a
-    refusal says **Comments are not allowed on this post**. `Escape` from the
-    comments returns to the exact source post.
+    one-row narration, with the visual comments label `Presentation`.
+    Comments that can be neither read nor written are never opened: a refusal
+    says **Comments are not allowed on this post** and leaves the user on the
+    post (invariant 60). `Escape` from the comments returns to the exact
+    source post.
 
 63. **Poll option roles are fixed when the dialog is built.** A
     multiple-choice poll uses check-box rows and a single-choice poll radio

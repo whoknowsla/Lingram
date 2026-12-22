@@ -359,6 +359,8 @@ In English it also asserts:
 - the poll exposes two radio buttons whose checked state matches the chosen
   answer;
 - the card validation problem is a live status;
+- the reason a chat cannot be written in is one focusable text field, named
+  **Message**, that cannot be edited;
 - lists and controls describe their keys: the one-tab-stop instruction, the
   message search shortcut, the emoji picker's category keys, the comments
   key on a channel post, the playback and player keys;
@@ -376,7 +378,7 @@ descriptions only.
 ## Tests in CI
 
 - **`.github/workflows/accessibility.yml`**, on pushes to `main` and on pull
-  requests, runs `scripts/check-atspi.sh` and the 16 display tests that need
+  requests, runs `scripts/check-atspi.sh` and the 17 display tests that need
   no hardware, NTgCalls, libmpv or WebKitGTK under Xvfb, and fails unless
   exactly that many passed.
 - **`.github/workflows/checks.yml`**, on pushes to `main` and on pull
