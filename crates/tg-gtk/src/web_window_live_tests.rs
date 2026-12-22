@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gtk::gio;
 use gtk::prelude::*;
@@ -311,19 +311,8 @@ impl Checks {
 }
 
 /// Runs the main loop until `done` or `limit`; whether `done` became true.
-fn pump_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let context = glib::MainContext::default();
-    let end = Instant::now() + limit;
-    loop {
-        while context.iteration(false) {}
-        if done() {
-            return true;
-        }
-        if Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+fn pump_until(limit: Duration, done: impl FnMut() -> bool) -> bool {
+    crate::test_support::pump_until(&glib::MainContext::default(), limit, done)
 }
 
 fn pump_for(time: Duration) {

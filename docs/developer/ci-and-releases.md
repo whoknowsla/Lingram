@@ -90,11 +90,11 @@ Its one job, `atspi` (90-minute limit), runs these steps:
 6. **Check AT-SPI tree**: `scripts/check-atspi.sh`, which builds `lingram`
    and checks the accessibility fixture's tree in English and in Turkish (see
    [the AT-SPI fixture](testing.md#the-deterministic-at-spi-fixture)).
-7. **Widget role tests on a display**: runs
-   `cargo test -p tg-gtk -- --ignored widgets::` under `xvfb-run` and
-   `dbus-run-session`, and fails if no test ran at all, because a filter that
-   matches nothing passes in libtest and a renamed module would otherwise go
-   quiet.
+7. **Display tests**: runs the ignored tg-gtk tests under `xvfb-run` and
+   `dbus-run-session`, skipping the probes, measurements and web engine
+   tests (see [display tests](testing.md#display-tests)), and fails unless
+   exactly 13 passed, because a skip that matches nothing is silent in libtest and a
+   renamed test would otherwise go quiet.
 
 This workflow and the checks workflow are the two that run on pull requests
 regardless of what changed. Format, Clippy and the full

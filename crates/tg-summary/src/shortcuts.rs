@@ -495,8 +495,13 @@ pub fn comments_hint(keymap: &Keymap) -> String {
     }
 }
 
-/// The footer of a message that failed to send.
-pub fn failed_send_footer(keymap: &Keymap) -> String {
+/// The footer of a message that failed to send. It names a way to retry
+/// only when TDLib can retry the send (`can_retry`), as the message menu
+/// offers one only then.
+pub fn failed_send_footer(keymap: &Keymap, can_retry: bool) -> String {
+    if !can_retry {
+        return t!("shortcuts-failed-send-no-retry");
+    }
     match spoken(keymap, Command::RetrySend) {
         Some(chord) => t!("shortcuts-failed-send-key", chord = chord),
         None => t!("shortcuts-failed-send"),
@@ -657,9 +662,65 @@ mod tests {
     fn the_prompt_states_the_rule_a_refused_key_will_not() {
         let prompt = shortcut_capture_prompt(Command::SearchChats);
         assert!(prompt.contains("Control or Alt"), "{prompt}");
-        assert!(prompt.contains("Control K"), "{prompt}");
+        assert_eq!(
+            prompt,
+            t!(
+                "shortcuts-capture-prompt-modified",
+                command = shortcut_command_label(Command::SearchChats),
+                default = "Control K"
+            )
+        );
         let prompt = shortcut_capture_prompt(Command::Reply);
         assert!(!prompt.contains("Control or Alt"), "{prompt}");
+        assert_eq!(
+            prompt,
+            t!(
+                "shortcuts-capture-prompt",
+                command = shortcut_command_label(Command::Reply),
+                default = "R"
+            )
+        );
+    }
+
+    /// The history list's key help is its description, the first thing
+    /// Orca reads about the keys there. Every key is in it, in a fixed
+    /// order, with the chord the user has; a command whose key another one
+    /// took drops out, and nothing else changes.
+    #[test]
+    fn the_history_help_names_every_key_in_order() {
+        let help = |reply: Option<&str>, edit: &str| {
+            let mut keys = vec![t!("shortcuts-history-move")];
+            keys.extend(reply.map(|chord| t!("shortcuts-history-reply", chord = chord)));
+            keys.extend([
+                t!("shortcuts-history-edit", chord = edit),
+                t!("shortcuts-history-forward", chord = "F"),
+                t!("shortcuts-history-open-comments", chord = "C"),
+                t!("shortcuts-history-space"),
+                t!("shortcuts-history-select-messages", chord = "Control Space"),
+                t!("shortcuts-history-delete", chord = "Delete"),
+                t!("shortcuts-history-copy-text", chord = "Control C"),
+                t!("shortcuts-history-save-file", chord = "Control S"),
+                t!("shortcuts-history-record-voice", chord = "Control R"),
+                t!("shortcuts-history-retry-send", chord = "F5"),
+                t!("shortcuts-history-read-text", chord = "Control Enter"),
+                t!("shortcuts-history-enter"),
+                t!("shortcuts-history-jump-to-newest", chord = "Control End"),
+            ]);
+            t!("shortcuts-history-description", keys = keys.join(", "))
+        };
+        assert_eq!(
+            history_key_description(&Keymap::default()),
+            help(Some("R"), "E")
+        );
+        let mut overrides = Overrides::default();
+        assert_eq!(
+            overrides.assign(Command::Edit, chord("r")),
+            Some(vec![Command::Reply])
+        );
+        assert_eq!(
+            history_key_description(&Keymap::new(&overrides)),
+            help(None, "R")
+        );
     }
 
     #[test]
@@ -675,10 +736,33 @@ mod tests {
             taking.contains("which will be left without one"),
             "{taking}"
         );
+        let search = shortcut_command_label(Command::SearchChats);
+        assert_eq!(
+            taking,
+            [
+                t!("shortcuts-held", chord = "Control K"),
+                t!("shortcuts-held-takes", commands = search.clone(), count = 1),
+                t!("shortcuts-held-confirm"),
+            ]
+            .join(" ")
+        );
         let sharing = shortcut_held(&keymap, Command::MuteMicrophone, &chord("<Control>k"));
         assert!(
             sharing.contains("Outside calls it stays the shortcut for Search chats"),
             "{sharing}"
+        );
+        assert_eq!(
+            sharing,
+            [
+                t!("shortcuts-held", chord = "Control K"),
+                t!(
+                    "shortcuts-held-shared-outside-calls",
+                    commands = search,
+                    count = 1
+                ),
+                t!("shortcuts-held-confirm"),
+            ]
+            .join(" ")
         );
         let shared = shortcut_held(&keymap, Command::EmojiPicker, &chord("<Control><Shift>m"));
         assert!(
@@ -753,6 +837,10 @@ mod tests {
             Some("Edit and Forward have no shortcut now")
         );
         assert_eq!(
+            shortcut_taken_from(&[Command::Reply, Command::Edit, Command::Forward]).as_deref(),
+            Some("Reply, Edit and Forward have no shortcut now")
+        );
+        assert_eq!(
             shortcut_restored(Command::Reply, &[Command::Forward]),
             "Reply is back to R. Forward has no shortcut now."
         );
@@ -798,85 +886,277 @@ mod tests {
         let mut overrides = Overrides::default();
         overrides.assign(Command::SaveFile, chord("F5"));
         let without = Keymap::new(&overrides);
-        assert_eq!(failed_send_footer(&defaults), "not sent, press F5 to retry");
         assert_eq!(
-            failed_send_footer(&without),
+            failed_send_footer(&defaults, true),
+            "not sent, press F5 to retry"
+        );
+        assert_eq!(
+            failed_send_footer(&without, true),
             "not sent, retry it from the message menu"
         );
+        // A send TDLib will not retry is not offered again anywhere.
+        for keymap in [&defaults, &without] {
+            assert_eq!(
+                failed_send_footer(keymap, false),
+                t!("shortcuts-failed-send-no-retry")
+            );
+            assert!(!failed_send_footer(keymap, false).contains("retry"));
+        }
         tg_i18n::with_language("tr", || {
             assert_eq!(
-                failed_send_footer(&defaults),
+                failed_send_footer(&defaults, true),
                 "gönderilmedi, yeniden denemek için F5 kısayoluna basın"
             );
             assert_eq!(
-                failed_send_footer(&without),
+                failed_send_footer(&without, true),
                 "gönderilmedi, mesaj menüsünden yeniden gönderebilirsiniz"
             );
         });
     }
 
-    /// The English sentences, whole: every word, space and stop as they were
-    /// before the wording moved into the catalog.
+    /// Each button's description names the key its command has, and with
+    /// none says only how else it opens, rather than naming a key that does
+    /// nothing.
     #[test]
-    fn the_english_sentences_are_unchanged() {
+    fn button_descriptions_name_the_key_their_command_has() {
         let defaults = Keymap::default();
+        let key = |command: Command| chord_spoken(defaults.chord(command).expect("a default"));
+        // The keymap after some other command took `command`'s key: the
+        // user moved it, so no sentence may still name it.
+        let taken_from = |command: Command| -> Keymap {
+            let chord = defaults.chord(command).expect("a default").clone();
+            Command::ALL
+                .into_iter()
+                .filter(|taker| *taker != command)
+                .find_map(|taker| {
+                    let mut overrides = Overrides::default();
+                    (overrides.assign(taker, chord.clone()) == Some(vec![command]))
+                        .then(|| Keymap::new(&overrides))
+                })
+                .unwrap_or_else(|| panic!("no command can take {command:?}'s key"))
+        };
+        type Describe = fn(&Keymap) -> String;
+        type WithKey = fn(String) -> String;
+        let descriptions: [(Command, Describe, WithKey, String); 12] = [
+            (
+                Command::EmojiPicker,
+                emoji_button_description,
+                |chord| t!("shortcuts-emoji-description-key", chord = chord),
+                t!("shortcuts-emoji-description"),
+            ),
+            (
+                Command::Attach,
+                attach_button_description,
+                |chord| t!("shortcuts-attach-description-key", chord = chord),
+                t!("shortcuts-attach-description"),
+            ),
+            (
+                Command::MuteParticipant,
+                participants_description,
+                |chord| t!("shortcuts-participants-description-key", chord = chord),
+                t!("shortcuts-participants-description"),
+            ),
+            (
+                Command::SelectMessages,
+                chat_list_key_description,
+                |chord| t!("shortcuts-chat-list-keys-select", chord = chord),
+                t!("chat-list-keys"),
+            ),
+            (
+                Command::SelectMessages,
+                selection_mode_hint,
+                |chord| t!("shortcuts-selection-hint-key", chord = chord),
+                t!("shortcuts-selection-hint"),
+            ),
+            (
+                Command::RecordVoice,
+                record_button_description,
+                |chord| t!("shortcuts-record-description-key", chord = chord),
+                t!("shortcuts-record-description"),
+            ),
+            (
+                Command::RecordVoice,
+                recording_status,
+                |chord| t!("shortcuts-recording-status-key", chord = chord),
+                t!("shortcuts-recording-status"),
+            ),
+            (
+                Command::OpenComments,
+                comments_hint,
+                |chord| t!("shortcuts-comments-hint-key", chord = chord),
+                t!("shortcuts-comments-hint"),
+            ),
+            (
+                Command::ReturnToCall,
+                call_still_running,
+                |chord| t!("shortcuts-call-still-running-key", chord = chord),
+                t!("shortcuts-call-still-running"),
+            ),
+            (
+                Command::VoiceCall,
+                voice_call_button_description,
+                |chord| t!("shortcuts-voice-call-description-key", chord = chord),
+                t!("shortcuts-voice-call-description"),
+            ),
+            (
+                Command::VideoCall,
+                video_call_button_description,
+                |chord| t!("shortcuts-video-call-description-key", chord = chord),
+                t!("shortcuts-video-call-description"),
+            ),
+            (
+                Command::RetrySend,
+                |keymap| failed_send_footer(keymap, true),
+                |chord| t!("shortcuts-failed-send-key", chord = chord),
+                t!("shortcuts-failed-send"),
+            ),
+        ];
+        for (command, describe, with_key, without_key) in descriptions {
+            assert_eq!(describe(&defaults), with_key(key(command)), "{command:?}");
+            let without = taken_from(command);
+            assert_eq!(without.chord(command), None, "{command:?}");
+            assert_eq!(describe(&without), without_key, "{command:?}");
+        }
+    }
+
+    /// Each command is its own row on the Settings page: two with one name
+    /// could not be told apart by ear.
+    #[test]
+    fn every_command_has_a_name_of_its_own() {
+        let mut seen = std::collections::BTreeMap::new();
+        for command in Command::ALL {
+            let label = shortcut_command_label(command);
+            assert!(!label.trim().is_empty(), "{command:?}");
+            if let Some(other) = seen.insert(label.clone(), command) {
+                panic!("{other:?} and {command:?} are both called {label:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_every_shortcut_says_whether_anything_changed() {
         assert_eq!(
-            shortcut_capture_prompt(Command::SearchChats),
-            "Waiting for a new shortcut for Search chats. It needs Control or Alt, or a \
-             function key. Enter now restores the default, Control K; Escape cancels."
-        );
-        assert_eq!(
-            shortcut_capture_prompt(Command::Reply),
-            "Waiting for a new shortcut for Reply. Enter now restores the default, R; Escape \
-             cancels."
-        );
-        assert_eq!(
-            shortcut_held(&defaults, Command::Reply, &chord("<Control>k")),
-            "Control K. It is the shortcut for Search chats now, which will be left without \
-             one. Enter confirms, Escape cancels."
-        );
-        assert_eq!(
-            shortcut_held(&defaults, Command::MuteMicrophone, &chord("<Control>k")),
-            "Control K. Outside calls it stays the shortcut for Search chats. Enter confirms, \
-             Escape cancels."
-        );
-        assert_eq!(
-            history_key_description(&defaults),
-            "Up and Down move between messages, R replies, E edits, F forwards, C opens a \
-             channel post's comments, Space plays and pauses a voice message, and selects a \
-             message in selection mode, Shift with Left or Right changes the playback speed, \
-             Control Space starts or ends selection mode, Delete deletes, \
-             Control C copies, Control S saves media, Control R records a voice message, F5 \
-             retries a failed send, Control Enter opens selectable message text, Enter opens \
-             media, a poll, comments, a shared contact, or the quoted message, Control End jumps to the \
-             newest. \
-             The Menu key or Shift F10 opens all actions for the focused message."
-        );
-        assert_eq!(
-            emoji_button_description(&defaults),
-            "Opens categorized emoji. Control Shift E opens it from the conversation. In the \
-             picker, Control Left and Control Right switch categories"
-        );
-        assert_eq!(
-            attach_button_description(&defaults),
-            "Opens the attach menu: photo, file, a new poll, or a contact. Control Shift A opens it from \
-             anywhere in this conversation"
-        );
-        assert_eq!(
-            participants_description(&defaults),
-            "Up and Down read participants. Control M mutes the one you are on. Menu key opens \
-             actions."
-        );
-        assert_eq!(shortcut_row_value(&defaults, Command::Reply), "R");
-        assert_eq!(chord_spoken(&chord("<Control>i")), "Control I");
-        assert_eq!(chord_visible(&chord("<Control>Left")), "Ctrl+Left");
-        assert_eq!(
-            shortcut_taken_from(&[Command::Reply, Command::Edit, Command::Forward]).as_deref(),
-            Some("Reply, Edit and Forward have no shortcut now")
+            shortcuts_reset_all_done(true),
+            t!("shortcuts-reset-all-done")
         );
         assert_eq!(
             shortcuts_reset_all_done(false),
-            "Every shortcut is already at its default"
+            t!("shortcuts-reset-all-nothing")
+        );
+        assert_ne!(
+            shortcuts_reset_all_done(true),
+            shortcuts_reset_all_done(false)
+        );
+    }
+
+    /// The confirmation before every shortcut is reset, and the urgent
+    /// sentence for a second call, are the catalog's.
+    #[test]
+    fn fixed_sentences_are_the_catalogs() {
+        assert_eq!(
+            shortcuts_reset_all_heading(),
+            t!("shortcuts-reset-all-heading")
+        );
+        assert_eq!(shortcuts_reset_all_body(), t!("shortcuts-reset-all-body"));
+        assert_eq!(call_already_running(), t!("shortcuts-call-already-running"));
+    }
+
+    /// Every key with a name of its own is said by it, never by GDK's
+    /// spelling, and no two keys sound alike in either language: a
+    /// listener told one key must not press another.
+    #[test]
+    fn every_named_key_has_a_name_no_other_key_shares() {
+        let named = [
+            "Return",
+            "Page_Up",
+            "Page_Down",
+            "Home",
+            "End",
+            "Delete",
+            "Left",
+            "Right",
+            "Up",
+            "Down",
+            "Print",
+            "space",
+            "Tab",
+            "Insert",
+            "BackSpace",
+            "Escape",
+            "Menu",
+            "Pause",
+            "comma",
+            "period",
+            "slash",
+            "backslash",
+            "minus",
+            "equal",
+            "plus",
+            "semicolon",
+            "colon",
+            "apostrophe",
+            "quotedbl",
+            "grave",
+            "asciitilde",
+            "bracketleft",
+            "bracketright",
+            "braceleft",
+            "braceright",
+            "parenleft",
+            "parenright",
+            "less",
+            "greater",
+            "question",
+            "exclam",
+            "at",
+            "numbersign",
+            "dollar",
+            "percent",
+            "asciicircum",
+            "ampersand",
+            "asterisk",
+            "underscore",
+            "bar",
+            "i",
+            "ccedilla",
+            "gbreve",
+            "idotless",
+            "odiaeresis",
+            "scedilla",
+            "udiaeresis",
+            "adiaeresis",
+            "ssharp",
+            "eacute",
+            "egrave",
+            "agrave",
+            "ntilde",
+            "aring",
+            "ae",
+            "oslash",
+        ];
+        for language in ["en", "tr"] {
+            tg_i18n::with_language(language, || {
+                let mut heard = std::collections::BTreeMap::new();
+                for key in named {
+                    let name = key_name(key).unwrap_or_else(|| panic!("{key} has no name"));
+                    assert!(!name.is_empty() && !name.contains('_'), "{key}: {name:?}");
+                    if let Some(other) = heard.insert(name.clone(), key) {
+                        panic!("{language}: {key} and {other} are both said {name:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_rows_value_is_its_visible_chord() {
+        let defaults = Keymap::default();
+        assert_eq!(shortcut_row_value(&defaults, Command::Reply), "R");
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Edit, chord("r"));
+        assert_eq!(
+            shortcut_row_value(&Keymap::new(&overrides), Command::Reply),
+            t!("shortcuts-no-shortcut")
         );
     }
 

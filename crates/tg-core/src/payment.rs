@@ -174,6 +174,91 @@ impl Invoice {
     }
 }
 
+/// What an order still lacks before it may go to the seller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderProblem {
+    Name,
+    PhoneNumber,
+    EmailAddress,
+    Country,
+    City,
+    Street,
+    PostalCode,
+}
+
+/// `order` with every field the invoice did not ask for left out.
+///
+/// `validateOrderInfo` sends whatever it is given to the seller's bot. The
+/// rows for fields the invoice does not need are hidden, but a saved order
+/// filled them anyway, so a seller asking only for an address also received
+/// the saved name, phone number and e-mail. This is the one place the form's
+/// contents become the request, and it is cut to the request here.
+pub fn requested_order_info(order: &OrderInfo, invoice: &Invoice) -> OrderInfo {
+    let wanted = |needed: bool, value: &str| {
+        if needed {
+            value.to_owned()
+        } else {
+            String::new()
+        }
+    };
+    OrderInfo {
+        name: wanted(invoice.need_name, &order.name),
+        phone_number: wanted(invoice.need_phone_number, &order.phone_number),
+        email_address: wanted(invoice.need_email_address, &order.email_address),
+        shipping_address: order
+            .shipping_address
+            .clone()
+            .filter(|_| invoice.need_shipping_address),
+    }
+}
+
+/// The first thing `invoice` asks for that `order` lacks, in the order the
+/// form asks for them: the form names it and keeps its Continue button
+/// disabled until there is none.
+pub fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<OrderProblem> {
+    if invoice.need_name && order.name.trim().is_empty() {
+        return Some(OrderProblem::Name);
+    }
+    if invoice.need_phone_number && order.phone_number.trim().is_empty() {
+        return Some(OrderProblem::PhoneNumber);
+    }
+    if invoice.need_email_address && !plausible_email(&order.email_address) {
+        return Some(OrderProblem::EmailAddress);
+    }
+    if let Some(address) = &order.shipping_address {
+        if address.country_code.len() != 2
+            || !address
+                .country_code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic())
+        {
+            return Some(OrderProblem::Country);
+        }
+        if address.city.trim().is_empty() {
+            return Some(OrderProblem::City);
+        }
+        if address.street_line1.trim().is_empty() {
+            return Some(OrderProblem::Street);
+        }
+        if address.postal_code.trim().is_empty() {
+            return Some(OrderProblem::PostalCode);
+        }
+    }
+    None
+}
+
+fn plausible_email(address: &str) -> bool {
+    address
+        .trim()
+        .split_once('@')
+        .is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && !domain.chars().any(char::is_whitespace)
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaymentProvider {
     Stripe {
@@ -646,9 +731,14 @@ async fn stripe_token(key: &str, card: &ValidatedCard) -> Result<String, Payment
         .send()
         .await
         .map_err(|_| PaymentError::Network)?;
-    let body = provider_answer(response).await?;
-    let id = body["id"].as_str().unwrap_or("");
-    let kind = body["type"].as_str().unwrap_or("");
+    stripe_credentials(&provider_answer(response).await?)
+}
+
+/// The credentials `sendPaymentForm` carries for a Stripe token: its type
+/// and identifier, both of which the answer must hold.
+fn stripe_credentials(answer: &Value) -> Result<String, PaymentError> {
+    let id = answer["id"].as_str().unwrap_or("");
+    let kind = answer["type"].as_str().unwrap_or("");
     if id.is_empty() || kind.is_empty() {
         return Err(PaymentError::InvalidProviderResponse);
     }
@@ -670,8 +760,12 @@ async fn smart_glocal_token(
         .send()
         .await
         .map_err(|_| PaymentError::Network)?;
-    let body = provider_answer(response).await?;
-    let token = body["data"]["token"].as_str().unwrap_or("");
+    smart_glocal_credentials(&provider_answer(response).await?)
+}
+
+/// The credentials `sendPaymentForm` carries for a Smart Glocal token.
+fn smart_glocal_credentials(answer: &Value) -> Result<String, PaymentError> {
+    let token = answer["data"]["token"].as_str().unwrap_or("");
     if token.is_empty() {
         return Err(PaymentError::InvalidProviderResponse);
     }
@@ -994,8 +1088,14 @@ fn current_year_month() -> (u32, u32) {
         .unwrap_or_default()
         .as_secs() as i64
         / 86_400;
-    // Howard Hinnant's civil-from-days algorithm, with Unix day zero as
-    // 1970-01-01. It avoids bringing a calendar library into the domain layer.
+    year_month_of_day(days)
+}
+
+/// The Gregorian year and month of a day counted from 1970-01-01, which is
+/// day zero.
+fn year_month_of_day(days: i64) -> (u32, u32) {
+    // Howard Hinnant's civil-from-days algorithm. It avoids bringing a
+    // calendar library into the domain layer.
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let day_of_era = z - era * 146_097;
@@ -1126,6 +1226,67 @@ fn currency_decimals(currency: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An expiry date is judged against this month, so the calendar must be
+    /// right at every edge: a month, a year, a leap day, a century that is
+    /// not a leap year and one that is, and either side of 1970 and of the
+    /// algorithm's own era boundary.
+    #[test]
+    fn a_day_falls_in_its_calendar_month() {
+        for (days, year_month, date) in [
+            (0, (1970, 1), "1970-01-01"),
+            (-1, (1969, 12), "1969-12-31"),
+            (58, (1970, 2), "1970-02-28"),
+            (59, (1970, 3), "1970-03-01"),
+            (11_016, (2000, 2), "2000-02-29"),
+            (11_017, (2000, 3), "2000-03-01"),
+            (20_818, (2026, 12), "2026-12-31"),
+            (20_819, (2027, 1), "2027-01-01"),
+            (47_540, (2100, 2), "2100-02-28"),
+            (47_541, (2100, 3), "2100-03-01"),
+            (-25_509, (1900, 2), "1900-02-28"),
+            (-25_508, (1900, 3), "1900-03-01"),
+            (-719_162, (1, 1), "0001-01-01"),
+            (-719_468, (0, 3), "0000-03-01"),
+            (-719_469, (0, 2), "0000-02-29"),
+        ] {
+            assert_eq!(year_month_of_day(days), year_month, "{date}");
+        }
+        // This month is the month of the clock's day, counted in whole UTC
+        // days; read twice, so that a midnight between the two readings
+        // cannot fail the test.
+        let today = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("the clock is after 1970")
+                .as_secs() as i64
+                / 86_400
+        };
+        let (before, read, after) = (today(), current_year_month(), today());
+        assert!(
+            read == year_month_of_day(before) || read == year_month_of_day(after),
+            "{read:?} is not the month of day {before} or {after}"
+        );
+        assert!(read.0 >= 2026, "this code was written in 2026: {read:?}");
+    }
+
+    /// These are the tokens `sendPaymentForm` carries: usable by anyone who
+    /// reads a log line holding one.
+    #[test]
+    fn payment_credentials_never_print_their_token() {
+        let token = "tok_sentinel_4242";
+        for credentials in [
+            PaymentCredentials::New {
+                data: format!(r#"{{"id":"{token}"}}"#),
+                allow_save: false,
+            },
+            PaymentCredentials::Saved { id: token.into() },
+        ] {
+            let printed = format!("{credentials:?}");
+            assert!(!printed.contains(token), "{printed}");
+            assert!(printed.contains("<redacted>"), "{printed}");
+        }
+    }
 
     #[test]
     fn a_typed_amount_is_read_in_the_currencys_smallest_units() {
@@ -1451,6 +1612,315 @@ mod tests {
         ));
     }
 
+    /// Every field's edge, one at a time, on a card that is otherwise
+    /// good: what the checkout says is wrong must be the field that is.
+    #[test]
+    fn each_card_field_is_refused_at_its_own_edge() {
+        let now = (2030, 6);
+        let check = |edit: &dyn Fn(&mut CardInput), provider: &PaymentProvider| {
+            let mut input = card("4242 4242 4242 4242");
+            edit(&mut input);
+            input.validate(provider, now).map(drop)
+        };
+        let stripe = stripe();
+        let ok: Result<(), CardProblem> = Ok(());
+        let number = |n: &'static str| move |c: &mut CardInput| c.number = Zeroizing::new(n.into());
+        // Twelve to nineteen digits, each Luhn-valid; spaces and hyphens
+        // are how people type them.
+        for (digits, expected) in [
+            ("41111111112", Err(CardProblem::Number)),
+            ("411111111117", ok),
+            ("4111111111111111110", ok),
+            ("41111111111111111115", Err(CardProblem::Number)),
+            ("4242-4242-4242-4242", ok),
+            ("4242 4242 4242 424x", Err(CardProblem::Number)),
+            // Doubled digits above 4 are the ones Luhn folds back.
+            ("3782 822463 10005", ok),
+            ("3782 822463 10006", Err(CardProblem::Number)),
+        ] {
+            assert_eq!(check(&number(digits), &stripe), expected, "{digits}");
+        }
+        // This month is still good; last month is not.
+        let expiry = |e: &'static str| move |c: &mut CardInput| c.expiry = e.into();
+        for (date, expected) in [
+            ("05/30", Err(CardProblem::Expiry)),
+            ("06/30", ok),
+            ("07/30", ok),
+            ("12/29", Err(CardProblem::Expiry)),
+            ("01/31", ok),
+        ] {
+            assert_eq!(check(&expiry(date), &stripe), expected, "{date}");
+        }
+        let code =
+            |v: &'static str| move |c: &mut CardInput| c.security_code = Zeroizing::new(v.into());
+        for (digits, expected) in [
+            ("12", Err(CardProblem::SecurityCode)),
+            ("123", ok),
+            ("1234", ok),
+            ("12345", Err(CardProblem::SecurityCode)),
+            ("12a", Err(CardProblem::SecurityCode)),
+        ] {
+            assert_eq!(check(&code(digits), &stripe), expected, "{digits}");
+        }
+        // The holder, the country and the postal code are asked for only
+        // where the provider needs them.
+        let lenient = PaymentProvider::Stripe {
+            publishable_key: "pk_test".into(),
+            need_country: false,
+            need_postal_code: false,
+            need_cardholder_name: false,
+        };
+        let blank_name = |c: &mut CardInput| c.cardholder_name = "  ".into();
+        assert_eq!(
+            check(&blank_name, &stripe),
+            Err(CardProblem::CardholderName)
+        );
+        assert_eq!(check(&blank_name, &lenient), ok);
+        let country = |v: &'static str| move |c: &mut CardInput| c.country_code = v.into();
+        for (code, expected) in [
+            (" tr ", ok),
+            ("gbr", Err(CardProblem::Country)),
+            ("g", Err(CardProblem::Country)),
+            ("g1", Err(CardProblem::Country)),
+        ] {
+            assert_eq!(check(&country(code), &stripe), expected, "{code:?}");
+            assert_eq!(check(&country(code), &lenient), ok, "{code:?} not needed");
+        }
+        let blank_postal = |c: &mut CardInput| c.postal_code = " ".into();
+        assert_eq!(check(&blank_postal, &stripe), Err(CardProblem::PostalCode));
+        assert_eq!(check(&blank_postal, &lenient), ok);
+    }
+
+    #[test]
+    fn an_expiry_is_a_real_month_of_a_real_year() {
+        for (typed, expected) in [
+            ("1/30", Some((1, 2030))),
+            (" 12 / 2199 ", Some((12, 2199))),
+            ("01/99", Some((1, 2099))),
+            ("01/100", None),
+            ("01/2200", None),
+            ("00/30", None),
+            ("13/30", None),
+            ("12-30", None),
+        ] {
+            assert_eq!(parse_expiry(typed), expected, "{typed:?}");
+        }
+    }
+
+    /// The checkout's own entry point reads this month from the clock: a
+    /// card that ran out years ago is refused, and the sentence said for
+    /// each problem is the catalog's.
+    #[test]
+    fn the_checkout_refuses_a_card_that_has_run_out() {
+        let mut old = card("4242 4242 4242 4242");
+        old.expiry = "01/20".into();
+        assert_eq!(validate_card(old, &stripe()), Err(CardProblem::Expiry));
+        assert_eq!(
+            validate_card(card("4242 4242 4242 4242"), &stripe()),
+            Ok(())
+        );
+        for problem in [
+            CardProblem::Number,
+            CardProblem::Expiry,
+            CardProblem::SecurityCode,
+            CardProblem::CardholderName,
+            CardProblem::Country,
+            CardProblem::PostalCode,
+        ] {
+            assert_eq!(problem.to_string(), problem.message());
+            assert!(!problem.message().is_empty());
+        }
+    }
+
+    #[test]
+    fn american_express_has_two_prefixes() {
+        assert_eq!(card_brand("378282246310005"), "American Express");
+        assert_eq!(card_brand("341111111111111"), "American Express");
+        assert_ne!(card_brand("351111111111111"), "American Express");
+    }
+
+    /// A response as the HTTP client hands it over, without a network.
+    fn answer(status: u16, body: impl Into<Vec<u8>>) -> reqwest::Response {
+        reqwest::Response::from(
+            http::Response::builder()
+                .status(status)
+                .body(body.into())
+                .expect("a valid response"),
+        )
+    }
+
+    fn read(response: reqwest::Response) -> Result<Value, PaymentError> {
+        crate::test_support::block_on(provider_answer(response), Duration::from_secs(5))
+            .expect("an answer in memory is read at once")
+    }
+
+    /// What the checkout says after the provider answered: its token, its
+    /// own reason for a refusal, or that it could not be reached. A server
+    /// fault is a network problem the person can retry; a refusal without
+    /// a reason is named by its status, never passed off as success.
+    #[test]
+    fn a_provider_answer_decides_what_the_checkout_says() {
+        let token = json!({"id": "tok_1", "type": "card"});
+        assert_eq!(read(answer(200, token.to_string())).ok(), Some(token));
+        assert!(matches!(
+            read(answer(200, "<html>")),
+            Err(PaymentError::InvalidProviderResponse)
+        ));
+        let declined = json!({"error": {"message": "Your card was declined."}});
+        assert!(matches!(
+            read(answer(402, declined.to_string())),
+            Err(PaymentError::Provider(reason)) if reason == "Your card was declined."
+        ));
+        assert!(matches!(read(answer(503, "")), Err(PaymentError::Network)));
+        assert!(matches!(
+            read(answer(404, "")),
+            Err(PaymentError::Provider(reason)) if reason.contains("404")
+        ));
+    }
+
+    /// An answer is read up to its cap, 64 KiB, far above the few hundred
+    /// bytes of any real token answer, and refused whole beyond it.
+    #[test]
+    fn a_provider_answer_is_read_whole_up_to_its_cap_and_refused_past_it() {
+        assert_eq!(MAX_PROVIDER_ANSWER, 64 * 1024);
+        let quoted = |length: usize| format!("\"{}\"", "a".repeat(length - 2)).into_bytes();
+        assert!(read(answer(200, quoted(MAX_PROVIDER_ANSWER))).is_ok());
+        assert!(matches!(
+            read(answer(200, quoted(MAX_PROVIDER_ANSWER + 1))),
+            Err(PaymentError::InvalidProviderResponse)
+        ));
+    }
+
+    #[test]
+    fn a_token_answer_must_hold_every_part_the_payment_needs() {
+        assert_eq!(
+            stripe_credentials(&json!({"id": "tok_1", "type": "card", "extra": 1})).ok(),
+            Some(json!({"type": "card", "id": "tok_1"}).to_string())
+        );
+        for incomplete in [json!({"id": "tok_1"}), json!({"type": "card"}), json!({})] {
+            assert!(
+                matches!(
+                    stripe_credentials(&incomplete),
+                    Err(PaymentError::InvalidProviderResponse)
+                ),
+                "{incomplete}"
+            );
+        }
+        assert_eq!(
+            smart_glocal_credentials(&json!({"data": {"token": "t1"}})).ok(),
+            Some(json!({"type": "card", "token": "t1"}).to_string())
+        );
+        for incomplete in [json!({"data": {"token": ""}}), json!({"token": "t1"})] {
+            assert!(
+                matches!(
+                    smart_glocal_credentials(&incomplete),
+                    Err(PaymentError::InvalidProviderResponse)
+                ),
+                "{incomplete}"
+            );
+        }
+    }
+
+    /// Card details are never sent in the clear: the client refuses a plain
+    /// HTTP address before it connects to anything.
+    #[test]
+    fn the_payment_client_never_speaks_plain_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let address = format!("http://{}/", listener.local_addr().expect("its address"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let sent = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                http_client()
+                    .expect("a client")
+                    .post(address)
+                    .body("4242")
+                    .send(),
+            )
+            .await
+        });
+        let error = sent
+            .expect("refused at once, not left waiting")
+            .expect_err("refused");
+        assert!(error.is_builder(), "{error}");
+        assert!(listener.accept().is_err(), "nothing connected");
+    }
+
+    #[test]
+    fn a_wiped_body_holds_the_bytes_it_was_given() {
+        let body = wiped_body(Zeroizing::new(b"number=4242".to_vec()));
+        assert_eq!(body.as_bytes(), Some(&b"number=4242"[..]));
+    }
+
+    /// The invoice's tips and the buyer's saved details are read from the
+    /// form as TDLib sends them, and sent back the same way.
+    #[test]
+    fn tips_and_saved_details_come_from_the_form() {
+        let address = json!({
+            "@type": "address",
+            "country_code": "TR",
+            "state": "",
+            "city": "İzmir",
+            "street_line1": "Kordon 1",
+            "street_line2": "Daire 2",
+            "postal_code": "35000",
+        });
+        let saved = json!({
+            "@type": "orderInfo",
+            "name": "Ayşe",
+            "phone_number": "+90 555 000 00 00",
+            "email_address": "ayse@example.com",
+            "shipping_address": address,
+        });
+        let mut form = regular_form_with_parts(json!([{"label": "a", "amount": 100}]));
+        form["type"]["invoice"]["max_tip_amount"] = json!(500);
+        form["type"]["invoice"]["suggested_tip_amounts"] = json!([100, 250, 500]);
+        form["type"]["saved_order_info"] = saved.clone();
+        let PaymentFormKind::Regular(regular) = PaymentForm::parse(&form).expect("a form").kind
+        else {
+            panic!("regular form expected")
+        };
+        assert_eq!(regular.invoice.suggested_tip_amounts, [100, 250, 500]);
+        let info = regular.saved_order_info.expect("saved details");
+        assert_eq!(info.name, "Ayşe");
+        assert_eq!(
+            info.shipping_address.as_ref().map(|a| a.city.as_str()),
+            Some("İzmir")
+        );
+        assert_eq!(info.to_json(), saved);
+        // Nothing saved is nothing, not empty details.
+        assert_eq!(OrderInfo::parse(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_tip_is_none_or_up_to_the_sellers_most() {
+        let mut invoice = invoice_needing(false, false, false, false);
+        invoice.max_tip_amount = 500;
+        for (tip, valid) in [(0, true), (-1, false), (1, true), (500, true), (501, false)] {
+            assert_eq!(valid_tip(tip, &invoice), valid, "{tip}");
+        }
+        invoice.max_tip_amount = 0;
+        assert!(valid_tip(0, &invoice), "no tip is always allowed");
+        assert!(!valid_tip(1, &invoice));
+    }
+
+    #[test]
+    fn order_details_are_asked_for_when_any_one_is_needed() {
+        assert!(!invoice_needing(false, false, false, false).needs_order_info());
+        for needs in [
+            invoice_needing(true, false, false, false),
+            invoice_needing(false, true, false, false),
+            invoice_needing(false, false, true, false),
+            invoice_needing(false, false, false, true),
+        ] {
+            assert!(needs.needs_order_info());
+        }
+    }
+
     #[test]
     fn insecure_provider_urls_are_never_given_card_details() {
         assert!(matches!(
@@ -1504,6 +1974,8 @@ mod tests {
         assert_eq!(format_amount(149900, "try"), "1499.00 TRY");
         assert_eq!(format_amount(500, "JPY"), "500 JPY");
         assert_eq!(format_amount(-1234, "KWD"), "-1.234 KWD");
+        assert_eq!(format_amount(0, "USD"), "0.00 USD");
+        assert_eq!(format_amount(12345, "clf"), "1.2345 CLF");
         // Every representable amount is written as itself.
         assert_eq!(format_amount(i64::MIN, "USD"), "-92233720368547758.08 USD");
         assert_eq!(format_amount(i64::MIN, "JPY"), "-9223372036854775808 JPY");
@@ -1528,5 +2000,140 @@ mod tests {
             PaymentError::Card(CardProblem::Number).to_string(),
             "Enter a valid card number"
         );
+    }
+
+    fn invoice_needing(name: bool, phone: bool, email: bool, address: bool) -> Invoice {
+        Invoice {
+            currency: "USD".into(),
+            price_parts: Vec::new(),
+            subscription_period: 0,
+            max_tip_amount: 0,
+            suggested_tip_amounts: Vec::new(),
+            recurring_terms_url: String::new(),
+            terms_url: String::new(),
+            is_test: false,
+            need_name: name,
+            need_phone_number: phone,
+            need_email_address: email,
+            need_shipping_address: address,
+            is_flexible: false,
+        }
+    }
+
+    #[test]
+    fn a_seller_receives_only_the_fields_its_invoice_asks_for() {
+        let saved = OrderInfo {
+            name: "Ayşe".into(),
+            phone_number: "+90 555 000 00 00".into(),
+            email_address: "ayse@example.com".into(),
+            shipping_address: Some(Address {
+                country_code: "TR".into(),
+                city: "İzmir".into(),
+                street_line1: "Kordon 1".into(),
+                postal_code: "35000".into(),
+                ..Address::default()
+            }),
+        };
+        // An address-only invoice: the saved phone and e-mail stay here.
+        let sent = requested_order_info(&saved, &invoice_needing(false, false, false, true));
+        assert_eq!(
+            sent,
+            OrderInfo {
+                shipping_address: saved.shipping_address.clone(),
+                ..OrderInfo::default()
+            }
+        );
+        // And the other way round: no address goes to a seller that asked
+        // for a phone number.
+        let sent = requested_order_info(&saved, &invoice_needing(false, true, false, false));
+        assert_eq!(sent.phone_number, saved.phone_number);
+        assert!(sent.name.is_empty() && sent.email_address.is_empty());
+        assert_eq!(sent.shipping_address, None);
+    }
+
+    #[test]
+    fn required_order_fields_report_the_first_spoken_problem() {
+        let invoice = invoice_needing(true, true, true, false);
+        assert_eq!(
+            order_problem(&OrderInfo::default(), &invoice),
+            Some(OrderProblem::Name)
+        );
+    }
+
+    /// A shipping address names its country by two letters and is
+    /// complete down to the postal code; the first missing part is named.
+    #[test]
+    fn a_shipping_address_needs_a_two_letter_country_and_every_line() {
+        let invoice = invoice_needing(false, false, false, true);
+        let whole = Address {
+            country_code: "TR".into(),
+            state: String::new(),
+            city: "Izmir".into(),
+            street_line1: "Kordon 1".into(),
+            street_line2: String::new(),
+            postal_code: "35000".into(),
+        };
+        let problem = |address: Address| {
+            order_problem(
+                &OrderInfo {
+                    shipping_address: Some(address),
+                    ..OrderInfo::default()
+                },
+                &invoice,
+            )
+        };
+        assert_eq!(problem(whole.clone()), None);
+        for country in ["", "T", "TUR", "T1", "  "] {
+            assert_eq!(
+                problem(Address {
+                    country_code: country.into(),
+                    ..whole.clone()
+                }),
+                Some(OrderProblem::Country),
+                "{country:?}"
+            );
+        }
+        let without = |change: fn(&mut Address)| {
+            let mut address = whole.clone();
+            change(&mut address);
+            problem(address)
+        };
+        assert_eq!(without(|a| a.city = " ".into()), Some(OrderProblem::City));
+        assert_eq!(
+            without(|a| a.street_line1.clear()),
+            Some(OrderProblem::Street)
+        );
+        assert_eq!(
+            without(|a| a.postal_code.clear()),
+            Some(OrderProblem::PostalCode)
+        );
+    }
+
+    #[test]
+    fn an_e_mail_address_needs_a_local_part_and_a_domain() {
+        let invoice = invoice_needing(false, false, true, false);
+        let problem = |email: &str| {
+            order_problem(
+                &OrderInfo {
+                    email_address: email.into(),
+                    ..OrderInfo::default()
+                },
+                &invoice,
+            )
+        };
+        for broken in [
+            "",
+            "ayse",
+            "@example.com",
+            "ayse@",
+            "a@ @b",
+            "a@b@c",
+            "  @ ",
+        ] {
+            assert!(problem(broken).is_some(), "{broken:?} was accepted");
+        }
+        for fine in ["ayse@example.com", " ayse@example.com ", "a@b"] {
+            assert_eq!(problem(fine), None, "{fine:?} was refused");
+        }
     }
 }

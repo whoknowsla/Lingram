@@ -107,5 +107,9 @@ mod tests {
         assert_eq!(&text[10..11], " ");
         assert_eq!(&text[13..14], ":");
         assert_eq!(&text[16..17], ":");
+        // Every zone's offset in 2023 is whole minutes, so the seconds are
+        // the instant's own: 1_699_999_980 is a whole minute.
+        assert!(text.ends_with(":27"), "{text}");
+        assert!(exact_time(1_700_000_028).ends_with(":48"));
     }
 }

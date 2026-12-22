@@ -687,6 +687,48 @@ mod tests {
         assert!(entries[2].is_first && entries[2].is_last);
     }
 
+    /// Which messages start a group decides which ones say their sender's
+    /// name. A group holds one sender's messages less than 900 s apart:
+    /// 899 s keeps it, 900 s starts a new one, and so does another sender
+    /// however soon. A chat posting as itself is a sender too.
+    #[test]
+    fn a_group_ends_at_900_seconds_or_another_sender() {
+        let as_chat = |id, date, chat_id| Message {
+            sender_user_id: None,
+            sender_chat_id: Some(chat_id),
+            ..msg(id, date, 0, false)
+        };
+        let starts = |messages: Vec<Message>| -> Vec<bool> {
+            let mut w = HistoryWindow::new();
+            w.reset_initial(messages, 0, true, true);
+            w.rows()
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Message(entry) => Some(entry.is_first),
+                    _ => None,
+                })
+                .collect()
+        };
+        let t = noon(1);
+        assert_eq!(
+            starts(vec![
+                msg(1, t, 5, false),
+                msg(2, t + 899, 5, false),
+                msg(3, t + 899 + 900, 5, false),
+                msg(4, t + 899 + 901, 6, false),
+            ]),
+            [true, false, true, true]
+        );
+        assert_eq!(
+            starts(vec![
+                as_chat(1, t, -100),
+                as_chat(2, t + 10, -100),
+                as_chat(3, t + 20, -200),
+            ]),
+            [true, false, true]
+        );
+    }
+
     #[test]
     fn unread_divider_before_oldest_incoming_unread() {
         let mut w = HistoryWindow::new();
@@ -758,12 +800,72 @@ mod tests {
         assert_eq!(w.message_count(), 3);
     }
 
+    /// A page of older messages adds only what is older than the window, a
+    /// page of newer ones only what is newer: a stray message from the
+    /// other end would be placed out of order.
+    #[test]
+    fn each_page_adds_only_its_own_side_of_the_window() {
+        let mut w = HistoryWindow::new();
+        assert!(w.is_empty());
+        w.reset_initial(vec![msg(50, noon(2), 5, false)], 0, false, false);
+        assert!(!w.is_empty());
+        w.prepend_older(vec![msg(60, noon(2) + 60, 5, false)], false);
+        w.append_newer(vec![msg(40, noon(1), 5, false)], false);
+        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
+        assert_eq!(ids, [50]);
+        assert_eq!(w.get_message(50).map(|m| m.id), Some(50));
+        assert!(w.get_message(60).is_none());
+    }
+
+    /// A live message older than the newest one shown, which reaches the
+    /// client late, takes its place by id rather than the end.
+    #[test]
+    fn a_late_live_message_takes_its_place_by_id() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![msg(10, noon(1), 5, false), msg(30, noon(1) + 20, 5, false)],
+            0,
+            true,
+            true,
+        );
+        assert!(w.push_live(msg(20, noon(1) + 10, 5, false)));
+        assert!(w.push_live(msg(5, noon(1) - 10, 5, false)));
+        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
+        assert_eq!(ids, [5, 10, 20, 30]);
+    }
+
+    /// The first unread message is the focus target even when a date
+    /// separator stands between it and the divider.
+    #[test]
+    fn the_first_unread_message_is_found_past_a_date_separator() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![msg(10, noon(1), 5, false), msg(20, noon(2), 5, false)],
+            10,
+            true,
+            true,
+        );
+        let first = w.first_unread_index().expect("an unread message");
+        assert_eq!(w.rows()[first].message_id(), Some(20));
+    }
+
+    #[test]
+    fn only_a_failed_send_offers_retry() {
+        let mut failed = msg(10, noon(1), 9, true);
+        failed.sending_state = SendingState::Failed {
+            error: String::new(),
+            can_retry: true,
+        };
+        assert!(is_failed(&failed));
+        assert!(!is_failed(&msg(11, noon(1), 9, true)));
+    }
+
     #[test]
     fn empty_prepend_marks_end() {
         let mut w = HistoryWindow::new();
         w.reset_initial(vec![msg(50, noon(2), 5, false)], 0, false, true);
         let delta = w.prepend_older(vec![], true);
-        assert!(w.oldest_loaded);
+        assert!(w.oldest_loaded());
         assert_eq!(delta.prepended, 0);
     }
 
@@ -775,14 +877,14 @@ mod tests {
             .collect();
         w.reset_initial(initial, 0, false, true);
         assert_eq!(w.message_count(), 200);
-        assert!(w.newest_loaded);
+        assert!(w.newest_loaded());
         let older: Vec<Message> = (900..950)
             .map(|i| msg(i, noon(3) + i - 500, 5, false))
             .collect();
         let delta = w.prepend_older(older, false);
         assert_eq!(w.message_count(), 200);
         // Newest end trimmed → flag cleared.
-        assert!(!w.newest_loaded);
+        assert!(!w.newest_loaded());
         assert_eq!(w.first_message_id(), Some(900));
         // Fifty rows went in front even though the length did not change.
         assert_eq!(delta.prepended, 50);
@@ -841,7 +943,7 @@ mod tests {
             .collect();
         let delta = w.append_newer(newer, false);
         assert_eq!(w.message_count(), 200);
-        assert!(!w.oldest_loaded);
+        assert!(!w.oldest_loaded());
         assert_eq!(delta.appended, 50);
 
         // Into an empty window, everything is new.
@@ -855,7 +957,8 @@ mod tests {
         let mut w = HistoryWindow::new();
         w.reset_initial(vec![msg(10, noon(1), 5, false)], 0, true, false);
         assert!(!w.push_live(msg(20, noon(1) + 5, 5, false)));
-        w.newest_loaded = true;
+        // The reader reaches the present: an empty page of newer messages.
+        w.append_newer(Vec::new(), true);
         assert!(w.push_live(msg(20, noon(1) + 5, 5, false)));
         assert_eq!(w.last_message_id(), Some(20));
         // Duplicate rejected.
@@ -1111,5 +1214,22 @@ mod tests {
         assert_eq!(visible_message_row(&rows, 1020.0, 1090.0, true), Some(2));
         // Nothing allocated on screen.
         assert_eq!(visible_message_row(&rows, 5000.0, 5400.0, false), None);
+    }
+
+    /// A row within a pixel of the viewport counts as wholly inside it; of
+    /// two equal shares, `first` keeps the earlier and the other the later;
+    /// a row that only touches the edge is not on screen.
+    #[test]
+    fn rounding_and_ties_decide_the_visible_row_the_same_way_every_time() {
+        let rows = [extent(9.5, 50.0), extent(59.5, 71.0)];
+        assert_eq!(visible_message_row(&rows, 10.0, 130.0, true), Some(0));
+        assert_eq!(visible_message_row(&rows, 10.0, 130.0, false), Some(1));
+        let halves = [extent(0.0, 100.0), extent(100.0, 100.0)];
+        assert_eq!(visible_message_row(&halves, 50.0, 150.0, true), Some(0));
+        assert_eq!(visible_message_row(&halves, 50.0, 150.0, false), Some(1));
+        assert_eq!(
+            visible_message_row(&[extent(0.0, 100.0)], 100.0, 200.0, true),
+            None
+        );
     }
 }

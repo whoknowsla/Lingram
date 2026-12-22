@@ -170,6 +170,7 @@ check_rpm() {
         $installed_checks
         dnf remove -y -q lingram >/dev/null
         ! test -e /usr/bin/lingram
+        ! test -e /usr/lib/lingram
         echo 'removed cleanly'"
     # zypper refuses an unsigned package unless told: the release's packages
     # are checked by SHA256SUMS and their provenance attestation instead.
@@ -183,6 +184,7 @@ check_rpm() {
             $installed_checks
             zypper --non-interactive --quiet remove lingram >/dev/null
             ! test -e /usr/bin/lingram
+            ! test -e /usr/lib/lingram
             echo 'removed cleanly'"
     done
 }

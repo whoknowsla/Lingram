@@ -190,38 +190,9 @@ fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ChatKind;
 
     fn chat(id: ChatId, title: &str) -> Chat {
-        Chat {
-            action_bar: None,
-            id,
-            kind: ChatKind::Private { user_id: id },
-            supergroup_id: 0,
-            basic_group_id: 0,
-            title: title.into(),
-            photo: None,
-            permissions: Default::default(),
-            positions: Vec::new(),
-            last_message: None,
-            draft: None,
-            unread_count: 0,
-            unread_mention_count: 0,
-            unread_reaction_count: 0,
-            last_read_inbox_message_id: 0,
-            last_read_outbox_message_id: 0,
-            is_marked_as_unread: false,
-            is_muted: false,
-            mute_setting: Default::default(),
-            online_member_count: 0,
-            message_auto_delete_time: 0,
-            can_be_deleted_only_for_self: false,
-            can_be_deleted_for_all_users: false,
-            video_chat: None,
-            block_list: None,
-            can_be_reported: false,
-            view_as_topics: false,
-        }
+        crate::types::test_chat(id, title)
     }
 
     #[test]

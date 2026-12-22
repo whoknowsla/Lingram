@@ -168,6 +168,11 @@ rules are added or removed.
     the message box, or the **Join discussion**, **Unblock user** or
     **Unblock bot** button that replaces it, and `None` when there is none;
     `attach_button_widget` and `emoji_button_widget` follow the same rule.
+    GTK's `grab_focus` succeeds on a hidden widget, so
+    `focus::make_single_tab_stop` also refuses a neighbour that is not on
+    screen and leaves the key to GTK's own chain. That only keeps a missed
+    case from trapping focus: the key then goes wherever GTK's chain leads,
+    not to the region meant to come next.
 
 20. **The composer's focus order is fixed.** Forward from the history: the
     optional reactions list, the optional bot buttons and links, **Attach**

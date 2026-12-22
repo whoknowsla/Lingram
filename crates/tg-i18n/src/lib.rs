@@ -318,8 +318,10 @@ fn without_negative_zero(text: String) -> String {
 /// The sentence `id` in the active language, falling back to English. Use
 /// [`t!`] rather than calling this directly.
 pub fn message(id: &str, args: Option<&FluentArgs>) -> String {
-    let catalogs = &*CATALOGS;
-    let active = active_index();
+    message_in(&CATALOGS, active_index(), id, args)
+}
+
+fn message_in(catalogs: &[Catalog], active: usize, id: &str, args: Option<&FluentArgs>) -> String {
     if active != FALLBACK_INDEX {
         if let Some(text) = format(&catalogs[active], id, args) {
             return text;
@@ -437,21 +439,44 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_message_falls_back_to_english_then_to_its_identifier() {
+    fn a_message_no_catalog_has_falls_back_to_its_identifier() {
         with_language("tr", || {
             assert_eq!(message("common-cancel", None), "İptal");
             assert_eq!(message("no-such-message", None), "no-such-message");
         });
     }
 
+    /// Exercised against catalogs built here, so the shipped ones can stay
+    /// complete.
     #[test]
-    fn a_translation_that_cannot_format_falls_back_to_english() {
-        // Exercised against a catalog built here, so the shipped ones can
-        // stay complete: Turkish asks for a variable the caller never gave.
-        let english = load("en", &[("t.ftl", "greeting = Hello\n")]);
-        let turkish = load("tr", &[("t.ftl", "greeting = Merhaba { $name }\n")]);
-        assert_eq!(format(&turkish, "greeting", None), None);
-        assert_eq!(format(&english, "greeting", None).as_deref(), Some("Hello"));
+    fn a_translation_that_is_missing_or_cannot_format_falls_back_to_english() {
+        let catalogs = [
+            load(
+                "en",
+                &[(
+                    "t.ftl",
+                    "greeting = Hello\nfarewell = Goodbye\nthanks = Thanks\n",
+                )],
+            ),
+            // Turkish asks for a variable the caller never gave, and lacks
+            // one message altogether.
+            load(
+                "tr",
+                &[(
+                    "t.ftl",
+                    "greeting = Merhaba { $name }\nthanks = Teşekkürler\n",
+                )],
+            ),
+        ];
+        let turkish = 1;
+        assert_ne!(turkish, FALLBACK_INDEX);
+        assert_eq!(
+            message_in(&catalogs, turkish, "thanks", None),
+            "Teşekkürler"
+        );
+        assert_eq!(message_in(&catalogs, turkish, "greeting", None), "Hello");
+        assert_eq!(message_in(&catalogs, turkish, "farewell", None), "Goodbye");
+        assert_eq!(message_in(&catalogs, turkish, "nothing", None), "nothing");
     }
 
     #[test]

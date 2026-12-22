@@ -635,6 +635,73 @@ mod tests {
         }
     }
 
+    /// What libjpeg walks past on its way to the frame header, this walks
+    /// past too: fill bytes before a marker, a stand-alone restart marker,
+    /// a Huffman table (a 0xC_ marker that is not a frame), and a segment
+    /// holding nothing but its own length. A scan that starts before any
+    /// frame header has no size to read.
+    #[test]
+    fn a_jpeg_frame_is_found_past_everything_libjpeg_skips() {
+        let sof = [0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x03, 0x20];
+        for before in [
+            &[0xff, 0xff, 0xff][..],
+            &[0xff, 0xd0],
+            &[0xff, 0x01],
+            // DHT: length 6, then four bytes that would read as 0x0909 by
+            // 0x0909 if it were taken for a frame.
+            &[0xff, 0xc4, 0x00, 0x06, 0x09, 0x09, 0x09, 0x09],
+            &[0xff, 0xe0, 0x00, 0x02],
+        ] {
+            let mut jpeg = vec![0xff, 0xd8];
+            jpeg.extend_from_slice(before);
+            jpeg.extend_from_slice(&sof);
+            assert_eq!(
+                declared_dimensions(&jpeg),
+                Some((800, 600)),
+                "{before:02x?}"
+            );
+        }
+        for end in [0xda, 0xd9] {
+            let mut jpeg = vec![0xff, 0xd8, 0xff, end, 0x00, 0x04, 0x00, 0x00];
+            jpeg.extend_from_slice(&sof);
+            assert_eq!(declared_dimensions(&jpeg), None, "{end:02x}");
+        }
+    }
+
+    /// A lossless WebP chunk too short for its header is not read past.
+    #[test]
+    fn a_lossless_webp_chunk_shorter_than_its_header_is_not_measured() {
+        let mut short = lossless_webp(0x2f, 800, 600, 0);
+        short[16..20].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(declared_dimensions(&short), None);
+    }
+
+    /// The canvas size is 24 bits; a third byte that is not zero counts.
+    #[test]
+    fn a_webp_canvas_wider_than_sixteen_bits_is_measured_whole() {
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+        webp.resize(24, 0);
+        // 70 000 - 1 = 0x01116F wide, 10 - 1 high.
+        webp.extend_from_slice(&[0x6f, 0x11, 0x01, 0x09, 0x00, 0x00]);
+        assert_eq!(declared_dimensions(&webp), Some((70_000, 10)));
+    }
+
+    /// Reading the first megabyte of a file is enough for a frame header
+    /// behind most of a megabyte of metadata, as a camera writes.
+    #[test]
+    fn the_probe_reaches_a_frame_header_behind_much_metadata() {
+        let mut jpeg = vec![0xff, 0xd8];
+        for _ in 0..14 {
+            // Fourteen full APP1 segments: 917 490 bytes.
+            jpeg.extend_from_slice(&[0xff, 0xe1, 0xff, 0xff]);
+            jpeg.resize(jpeg.len() + 0xffff - 2, 0);
+        }
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x03, 0x20]);
+        jpeg.resize(4 << 20, 0);
+        let probed = &jpeg[..HEADER_PROBE_BYTES.min(jpeg.len())];
+        assert_eq!(declared_dimensions(probed), Some((800, 600)));
+    }
+
     /// A little-endian TIFF with one directory at offset 8 holding `entries`
     /// of `(tag, type, value)`, each a single value.
     fn tiff(entries: &[(u16, u16, u32)]) -> Vec<u8> {

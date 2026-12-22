@@ -202,15 +202,7 @@ impl Session {
                 "forum_topic_id": topic_id,
             }))
             .await?;
-        let mut settings = topic["notification_settings"].clone();
-        if !settings.is_object() {
-            return Err(TdError::Decode(
-                "getForumTopic returned no notification settings".into(),
-            ));
-        }
-        settings["@type"] = json!("chatNotificationSettings");
-        settings["use_default_mute_for"] = json!(!muted);
-        settings["mute_for"] = json!(if muted { i32::MAX } else { 0 });
+        let settings = muted_topic_settings(&topic, muted)?;
         self.handle
             .send_raw(json!({
                 "@type": "setForumTopicNotificationSettings",
@@ -404,9 +396,57 @@ fn read_forum_topic_requests(
     requests
 }
 
+/// The topic's notification settings, whole, with only its mute changed:
+/// `setForumTopicNotificationSettings` replaces every field.
+fn muted_topic_settings(topic: &Value, muted: bool) -> TdResult<Value> {
+    let mut settings = topic["notification_settings"].clone();
+    if !settings.is_object() {
+        return Err(TdError::Decode(
+            "getForumTopic returned no notification settings".into(),
+        ));
+    }
+    settings["@type"] = json!("chatNotificationSettings");
+    settings["use_default_mute_for"] = json!(!muted);
+    settings["mute_for"] = json!(if muted { i32::MAX } else { 0 });
+    Ok(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A whole-object write: what is not being changed goes back as it was.
+    #[test]
+    fn muting_a_topic_carries_its_other_notification_settings() {
+        let topic = json!({"notification_settings": {
+            "use_default_mute_for": true, "mute_for": 0,
+            "use_default_sound": false, "sound_id": "42",
+            "use_default_show_preview": false, "show_preview": false,
+            "disable_mention_notifications": true,
+            "a_field_from_a_later_schema": 7,
+        }});
+        for (muted, use_default, mute_for) in [(true, false, i64::from(i32::MAX)), (false, true, 0)]
+        {
+            let settings = muted_topic_settings(&topic, muted).expect("settings");
+            assert_eq!(settings["@type"], "chatNotificationSettings");
+            assert_eq!(settings["use_default_mute_for"], use_default);
+            assert_eq!(settings["mute_for"], mute_for);
+            for field in [
+                "use_default_sound",
+                "sound_id",
+                "use_default_show_preview",
+                "show_preview",
+                "disable_mention_notifications",
+                "a_field_from_a_later_schema",
+            ] {
+                assert_eq!(
+                    settings[field], topic["notification_settings"][field],
+                    "{field}"
+                );
+            }
+        }
+        assert!(muted_topic_settings(&json!({"notification_settings": null}), true).is_err());
+    }
 
     fn topic(id: i64) -> Value {
         json!({

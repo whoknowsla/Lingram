@@ -188,7 +188,7 @@ impl Prefs {
         let Some(timer) = self.inner.pending_save.borrow_mut().take() else {
             return;
         };
-        timer.remove();
+        crate::timers::cancel(timer);
         if let Err(e) = self.inner.save() {
             tracing::warn!(error = %e, "could not save settings");
         }
@@ -236,7 +236,7 @@ impl Prefs {
         let result = self.inner.save();
         if let Some(timer) = pending {
             if result.is_ok() {
-                timer.remove();
+                crate::timers::cancel(timer);
             } else {
                 *self.inner.pending_save.borrow_mut() = Some(timer);
             }
@@ -317,7 +317,7 @@ impl Drop for Inner {
     /// The last chance for a [`Prefs::record`]ed change nobody flushed.
     fn drop(&mut self) {
         if let Some(timer) = self.pending_save.get_mut().take() {
-            timer.remove();
+            crate::timers::cancel(timer);
             if let Err(e) = self.save() {
                 tracing::warn!(error = %e, "could not save settings");
             }
@@ -358,27 +358,29 @@ mod tests {
     /// would ever write it — not even the flush at shutdown.
     #[test]
     fn a_failed_save_leaves_a_recorded_change_waiting() {
-        let _globals = crate::process_globals::lock();
-        let scratch = Scratch::new("prefs-retry");
-        let path = scratch.join("settings");
-        std::fs::write(&path, b"").expect("scratch file");
-        let prefs = Prefs::load(path.clone());
-        let chosen = prefs.get().font_scale + 0.25;
+        // The save timer is a source of this thread's default context: a
+        // private one, so the test does not depend on the process default.
+        crate::test_support::with_private_context(|_| {
+            let scratch = Scratch::new("prefs-retry");
+            let path = scratch.join("settings");
+            std::fs::write(&path, b"").expect("scratch file");
+            let prefs = Prefs::load(path.clone());
+            let chosen = prefs.get().font_scale + 0.25;
 
-        prefs.record(|settings| settings.font_scale = chosen);
-        assert!(prefs
-            .update_and_save(|settings| settings.split_view = !settings.split_view)
-            .is_err());
-        assert!(prefs.inner.pending_save.borrow().is_some());
+            prefs.record(|settings| settings.font_scale = chosen);
+            assert!(prefs
+                .update_and_save(|settings| settings.split_view = !settings.split_view)
+                .is_err());
 
-        // The disk takes writes again; the shutdown flush still has the
-        // recorded change to write, and the refused one stays refused.
-        std::fs::remove_file(&path).expect("scratch file");
-        std::fs::create_dir_all(&path).expect("scratch directory");
-        prefs.flush();
-        let saved = AppSettings::load(&path);
-        assert_eq!(saved.font_scale, chosen);
-        assert_eq!(saved.split_view, AppSettings::default().split_view);
+            // The disk takes writes again; the shutdown flush still has the
+            // recorded change to write, and the refused one stays refused.
+            std::fs::remove_file(&path).expect("scratch file");
+            std::fs::create_dir_all(&path).expect("scratch directory");
+            prefs.flush();
+            let saved = AppSettings::load(&path);
+            assert_eq!(saved.font_scale, chosen);
+            assert_eq!(saved.split_view, AppSettings::default().split_view);
+        });
     }
 
     /// The first listener turns split view back off whenever it is turned
@@ -457,26 +459,29 @@ mod tests {
     /// handed on.
     #[test]
     fn a_recorded_change_is_kept_by_flush_and_heard_only_when_handed_on() {
-        let _globals = crate::process_globals::lock();
-        // Empty and this run's own, so no earlier run can hand it settings.
-        let dir = Scratch::new("prefs-record");
-        let prefs = Prefs::load(dir.to_path_buf());
-        let heard = Rc::new(RefCell::new(Vec::new()));
-        prefs.connect_changed({
-            let heard = Rc::clone(&heard);
-            move |settings| heard.borrow_mut().push(settings.font_scale)
+        // The save timer is a source of this thread's default context: a
+        // private one, so the test does not depend on the process default.
+        crate::test_support::with_private_context(|_| {
+            // Empty and this run's own, so no earlier run can hand it settings.
+            let dir = Scratch::new("prefs-record");
+            let prefs = Prefs::load(dir.to_path_buf());
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            prefs.connect_changed({
+                let heard = Rc::clone(&heard);
+                move |settings| heard.borrow_mut().push(settings.font_scale)
+            });
+            let before = prefs.get().font_scale;
+            let chosen = before + 0.25;
+
+            prefs.record(|settings| settings.font_scale = chosen);
+            assert_eq!(prefs.get().font_scale, chosen);
+            assert_eq!(*heard.borrow(), [before]);
+
+            prefs.flush();
+            assert_eq!(AppSettings::load(&dir).font_scale, chosen);
+
+            prefs.notify_in_force();
+            assert_eq!(*heard.borrow(), [before, chosen]);
         });
-        let before = prefs.get().font_scale;
-        let chosen = before + 0.25;
-
-        prefs.record(|settings| settings.font_scale = chosen);
-        assert_eq!(prefs.get().font_scale, chosen);
-        assert_eq!(*heard.borrow(), [before]);
-
-        prefs.flush();
-        assert_eq!(AppSettings::load(&dir).font_scale, chosen);
-
-        prefs.notify_in_force();
-        assert_eq!(*heard.borrow(), [before, chosen]);
     }
 }

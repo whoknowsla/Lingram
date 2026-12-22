@@ -626,6 +626,88 @@ mod tests {
         );
     }
 
+    /// Only a basic group shuts out a creator who left: TDLib refuses a
+    /// basic group to anyone who left it, while a supergroup's creator
+    /// keeps writing there and setting its timer.
+    #[test]
+    fn a_creator_who_left_a_supergroup_still_writes_there() {
+        let gone = ChatMemberStatus::Creator {
+            is_anonymous: false,
+            is_member: false,
+        };
+        assert!(send_rights(&GROUP, ChatPermissions::NONE, Some(gone)).text);
+        let timer = |kind: &ChatKind| {
+            can_change_auto_delete(kind, ChatPermissions::ALL, Some(gone), OneToOne::default())
+        };
+        assert!(timer(&GROUP));
+        assert!(!timer(&ChatKind::BasicGroup));
+    }
+
+    /// A group's administrator without the right to change its info sets
+    /// the timer only where the group lets every member do so.
+    #[test]
+    fn an_administrator_without_the_info_right_follows_the_group() {
+        let admin = Some(ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        }));
+        let locked = ChatPermissions {
+            can_change_info: false,
+            ..ChatPermissions::ALL
+        };
+        assert!(!can_change_auto_delete(
+            &GROUP,
+            locked,
+            admin,
+            OneToOne::default()
+        ));
+        assert!(can_change_auto_delete(
+            &GROUP,
+            ChatPermissions::ALL,
+            admin,
+            OneToOne::default()
+        ));
+        assert!(!can_change_auto_delete(
+            &CHANNEL,
+            ChatPermissions::ALL,
+            admin,
+            OneToOne::default()
+        ));
+    }
+
+    /// The join button replaces the composer only for someone outside a
+    /// discussion that asks them to join before writing.
+    #[test]
+    fn only_an_outsider_asked_to_join_is_offered_the_join() {
+        assert_eq!(discussion_join(ChatMemberStatus::Member, true, false), None);
+        assert_eq!(discussion_join(ChatMemberStatus::Left, false, false), None);
+    }
+
+    #[test]
+    fn any_single_attachment_kind_is_reason_enough_for_the_button() {
+        assert!(!AttachRights::default().any());
+        for rights in [
+            AttachRights {
+                photo: true,
+                ..AttachRights::default()
+            },
+            AttachRights {
+                document: true,
+                ..AttachRights::default()
+            },
+            AttachRights {
+                poll: true,
+                ..AttachRights::default()
+            },
+            AttachRights {
+                contact: true,
+                ..AttachRights::default()
+            },
+        ] {
+            assert!(rights.any(), "{rights:?}");
+        }
+    }
+
     /// Restricted and then gone is not a member: no composer, and a
     /// discussion's comment exception treats them as it treats anyone who
     /// left.
@@ -653,6 +735,15 @@ mod tests {
         let rights = send_rights(&private(), ChatPermissions::default(), None);
         assert!(rights.text && rights.voice);
         assert_eq!(rights.restriction, None);
+        // A person who takes no voice messages: their privacy setting
+        // arrives as the chat's voice-note permission.
+        let no_voice = ChatPermissions {
+            can_send_voice_notes: false,
+            ..ChatPermissions::default()
+        };
+        let rights = send_rights(&private(), no_voice, None);
+        assert!(rights.text);
+        assert!(!rights.voice);
     }
 
     #[test]
@@ -707,6 +798,33 @@ mod tests {
             })),
         );
         assert!(allowed.text && allowed.voice);
+    }
+
+    /// A creator or administrator attaches in a group whose permissions
+    /// take attaching away from members; a member there cannot.
+    #[test]
+    fn a_group_administrator_attaches_despite_group_permissions() {
+        let only_text = ChatPermissions {
+            can_send_basic_messages: true,
+            ..ChatPermissions::NONE
+        };
+        for status in [
+            ChatMemberStatus::administrator(ChatAdministratorRights::default()),
+            ChatMemberStatus::Creator {
+                is_anonymous: false,
+                is_member: true,
+            },
+        ] {
+            let rights = attach_rights(&GROUP, only_text, Some(status), PrivatePeer::default());
+            assert!(rights.photo && rights.document && rights.poll, "{status:?}");
+        }
+        let member = attach_rights(
+            &GROUP,
+            only_text,
+            Some(ChatMemberStatus::Member),
+            PrivatePeer::default(),
+        );
+        assert!(!member.photo && !member.document && !member.poll);
     }
 
     /// In a group the same administrator may write regardless of what the

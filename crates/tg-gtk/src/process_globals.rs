@@ -107,7 +107,19 @@ pub(crate) fn with_gtk<R: Send + 'static>(body: impl FnOnce() -> R + Send + 'sta
     .expect("the GTK test thread has died; see the first display-test failure");
     match outcome.recv_timeout(ANSWER_WITHIN) {
         Ok(Ok(value)) => value,
-        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        // The panic hook already ran on the GTK test thread, whose output
+        // is captured for whichever test started that thread, so the
+        // message never appeared under this test, and `resume_unwind` does
+        // not run the hook again. Panicking anew with the same text shows
+        // it here.
+        Ok(Err(panic)) => match panic
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+        {
+            Some(message) => panic!("on the GTK test thread: {message}"),
+            None => std::panic::resume_unwind(panic),
+        },
         Err(mpsc::RecvTimeoutError::Timeout) => panic!(
             "the display test did not finish within {ANSWER_WITHIN:?}; it is \
              still running on the GTK test thread"

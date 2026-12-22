@@ -1126,6 +1126,43 @@ mod tests {
         assert_eq!(ids.len(), Command::ALL.len());
     }
 
+    /// A category's id names its settings page, so each has its own.
+    #[test]
+    fn every_category_has_its_own_id() {
+        let ids: std::collections::HashSet<_> = Category::ALL.iter().map(|c| c.id()).collect();
+        assert_eq!(ids.len(), Category::ALL.len());
+        assert_eq!(Category::General.id(), "general");
+    }
+
+    /// Where text may have focus, Control with a key a text field uses is
+    /// refused, but adding Alt makes it a chord no field claims.
+    #[test]
+    fn a_text_field_keeps_its_own_control_keys_but_not_control_alt() {
+        assert!(!accepts(Command::Attach, &chord("<Control>c")));
+        assert!(!accepts(Command::Attach, &chord("<Control><Shift>z")));
+        assert!(accepts(Command::Attach, &chord("<Control><Alt>c")));
+    }
+
+    #[test]
+    fn a_modifier_alone_is_half_a_chord_and_the_first_bound_command_answers() {
+        assert!(Chord::new("Control_L", true, false, false).is_modifier_only());
+        assert!(!chord("<Control>k").is_modifier_only());
+        let keymap = Keymap::default();
+        let attach = Command::Attach.default_chord();
+        assert_eq!(
+            keymap.command_among(&attach, &[Command::AnswerCall, Command::Attach]),
+            Some(Command::AnswerCall)
+        );
+        assert_eq!(
+            keymap.command_among(&attach, &[Command::Attach]),
+            Some(Command::Attach)
+        );
+        assert_eq!(
+            keymap.command_among(&chord("<Control><Alt>F12"), &Command::ALL),
+            None
+        );
+    }
+
     #[test]
     fn every_default_obeys_its_own_rules() {
         for command in Command::ALL {
@@ -1298,14 +1335,20 @@ mod tests {
         }
     }
 
+    /// The user's changes as the settings file writes them.
+    fn settings_file(json: &str) -> Overrides {
+        serde_json::from_str(json).expect("a settings file")
+    }
+
     /// A change to a command that is gone is dropped when the file is read,
     /// and no command has a retired id.
     #[test]
     fn a_retired_id_is_dropped_and_never_reused() {
-        let read: Overrides =
-            serde_json::from_str(r#"{"show-chats": "<Control>1", "reply": "q"}"#).expect("read");
-        assert_eq!(read.0.len(), 1);
-        assert!(read.0.contains_key("reply"));
+        let read = settings_file(r#"{"show-chats": "<Control>1", "reply": "q"}"#);
+        assert_eq!(
+            serde_json::to_value(&read).expect("written back"),
+            serde_json::json!({"reply": "q"})
+        );
         for command in Command::ALL {
             assert!(!RETIRED_IDS.contains(&command.id()), "{command:?}");
         }
@@ -1364,8 +1407,7 @@ mod tests {
 
     #[test]
     fn a_super_chord_is_refused_where_it_is_read() {
-        let mut overrides = Overrides::default();
-        overrides.0.insert("reply".into(), Some("<Super>r".into()));
+        let overrides = settings_file(r#"{"reply": "<Super>r"}"#);
         assert!(Keymap::new(&overrides).is_default(Command::Reply));
     }
 
@@ -1460,9 +1502,7 @@ mod tests {
     /// table order keeps it.
     #[test]
     fn a_repeated_chord_in_the_file_is_given_once() {
-        let mut overrides = Overrides::default();
-        overrides.0.insert("reply".into(), Some("q".into()));
-        overrides.0.insert("edit".into(), Some("q".into()));
+        let overrides = settings_file(r#"{"reply": "q", "edit": "q"}"#);
         let keymap = Keymap::new(&overrides);
         assert!(keymap.matches(Command::Reply, &chord("q")));
         assert_eq!(keymap.chord(Command::Edit), None);
@@ -1473,9 +1513,7 @@ mod tests {
     /// the chord back from the command the user just gave it to.
     #[test]
     fn a_chord_moved_past_a_repeat_in_the_file_stays_where_it_was_put() {
-        let mut overrides = Overrides::default();
-        overrides.0.insert("reply".into(), Some("q".into()));
-        overrides.0.insert("edit".into(), Some("q".into()));
+        let mut overrides = settings_file(r#"{"reply": "q", "edit": "q"}"#);
         // Only Reply held it, so only Reply has lost something to say.
         assert_eq!(
             overrides.assign(Command::Forward, chord("q")),
@@ -1511,8 +1549,7 @@ mod tests {
     /// The user's choice beats a default that arrives later on the same key.
     #[test]
     fn a_users_chord_outranks_a_default_on_the_same_key() {
-        let mut overrides = Overrides::default();
-        overrides.0.insert("reply".into(), Some("e".into()));
+        let overrides = settings_file(r#"{"reply": "e"}"#);
         let keymap = Keymap::new(&overrides);
         assert!(keymap.matches(Command::Reply, &chord("e")));
         assert_eq!(keymap.chord(Command::Edit), None);
@@ -1520,13 +1557,14 @@ mod tests {
 
     #[test]
     fn overrides_round_trip_through_json_and_keep_unknown_ids() {
-        let mut overrides = Overrides::default();
+        let mut overrides = settings_file(r#"{"from-a-later-version": "<Alt>x"}"#);
         overrides.assign(Command::Reply, chord("<Control>k"));
-        overrides
-            .0
-            .insert("from-a-later-version".into(), Some("<Alt>x".into()));
         let text = serde_json::to_string(&overrides).expect("serialize");
         assert!(text.contains(r#""search-chats":null"#), "{text}");
+        assert!(
+            text.contains(r#""from-a-later-version":"<Alt>x""#),
+            "{text}"
+        );
         let back: Overrides = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(back, overrides);
     }

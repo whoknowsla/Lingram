@@ -504,7 +504,8 @@ mod tests {
         assert_eq!(published.remove_account(1), vec![second]);
         assert!(!published.contains((1, 10, 101)));
         assert!(published.contains((2, 20, 200)));
-        assert!(published.0.len() == 1 && published.0.contains_key(&other));
+        assert_eq!(published.remove_account(2), vec![other]);
+        assert!(!published.contains((2, 20, 200)));
     }
 
     #[test]

@@ -175,35 +175,7 @@ impl Session {
         let handle = self.handle.clone();
         let mut auth = self.auth_rx.clone();
         let task = runtime().spawn(async move {
-            let mut confirmed = true;
-            if *auth.borrow_and_update() != AuthState::Closed {
-                let closed = async {
-                    // The wait goes on regardless. A refusal does not mean
-                    // `Closed` cannot come: during shutdown the runtime
-                    // refuses this request but sends its own `close`, and a
-                    // client whose state can never change ends the wait at
-                    // once below, when its reducer drops the sender.
-                    if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
-                        tracing::warn!(error = %e, "close request failed");
-                    }
-                    while *auth.borrow_and_update() != AuthState::Closed {
-                        if auth.changed().await.is_err() {
-                            // The sender is gone, so no further state will
-                            // ever arrive. Nothing confirms the database was
-                            // released.
-                            return false;
-                        }
-                    }
-                    true
-                };
-                confirmed = match tokio::time::timeout(CLOSE_TIMEOUT, closed).await {
-                    Ok(reached) => reached,
-                    Err(_) => {
-                        tracing::warn!("TDLib client did not report closed in time");
-                        false
-                    }
-                };
-            }
+            let confirmed = close_confirmed(&handle, &mut auth, CLOSE_TIMEOUT).await;
             if confirmed {
                 // Usually gone already: the receive thread forgets a client
                 // straight after delivering its `Closed`.
@@ -240,5 +212,94 @@ impl Session {
             "notification_group_id": key.group_id,
             "notification_id": key.id,
         }));
+    }
+}
+
+/// Asks TDLib to close the client, and whether it then reported
+/// `authorizationStateClosed` within `limit`: the only confirmation that it
+/// let go of the database ([`Session::close`]). A client already closed is
+/// not asked again.
+async fn close_confirmed(
+    handle: &TdHandle,
+    auth: &mut watch::Receiver<AuthState>,
+    limit: std::time::Duration,
+) -> bool {
+    if *auth.borrow_and_update() == AuthState::Closed {
+        return true;
+    }
+    let closed = async {
+        // The wait goes on regardless. A refusal does not mean `Closed`
+        // cannot come: during shutdown the runtime refuses this request but
+        // sends its own `close`, and a client whose state can never change
+        // ends the wait at once below, when its reducer drops the sender.
+        if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
+            tracing::warn!(error = %e, "close request failed");
+        }
+        while *auth.borrow_and_update() != AuthState::Closed {
+            if auth.changed().await.is_err() {
+                // The sender is gone, so no further state will ever arrive.
+                // Nothing confirms the database was released.
+                return false;
+            }
+        }
+        true
+    };
+    match tokio::time::timeout(limit, closed).await {
+        Ok(reached) => reached,
+        Err(_) => {
+            tracing::warn!("TDLib client did not report closed in time");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Far past anything here takes; a wait that reaches it is stuck.
+    const PATIENCE: Duration = Duration::from_secs(15);
+
+    /// Only an observed `Closed` lets the account directory be retired
+    /// (invariant 84): every other ending is "not confirmed".
+    #[tokio::test]
+    async fn only_an_observed_close_confirms_it() {
+        let refusing = TdHandle::refusing();
+
+        // Already closed: confirmed, without asking again.
+        let (_tx, mut auth) = watch::channel(AuthState::Closed);
+        assert!(close_confirmed(&refusing, &mut auth, PATIENCE).await);
+
+        // The request refused, and `Closed` arriving all the same: the wait
+        // went on past the refusal.
+        let (tx, mut auth) = watch::channel(AuthState::Ready);
+        let waiting =
+            tokio::spawn(async move { close_confirmed(&refusing, &mut auth, PATIENCE).await });
+        // The test runtime has one thread: one yield runs the task until it
+        // waits for a state, the request already refused.
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting.is_finished(),
+            "it stopped waiting before the close"
+        );
+        tx.send_replace(AuthState::Closing);
+        tx.send_replace(AuthState::Closed);
+        assert!(tokio::time::timeout(PATIENCE, waiting)
+            .await
+            .expect("stuck")
+            .expect("task"));
+
+        // The reducer gone before any `Closed`: nothing will ever confirm it.
+        let (tx, mut auth) = watch::channel(AuthState::Ready);
+        drop(tx);
+        assert!(!close_confirmed(&TdHandle::refusing(), &mut auth, PATIENCE).await);
+
+        // No `Closed` within the limit.
+        let (_tx, mut auth) = watch::channel(AuthState::Ready);
+        assert!(
+            !close_confirmed(&TdHandle::refusing(), &mut auth, Duration::from_millis(20)).await
+        );
     }
 }

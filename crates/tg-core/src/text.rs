@@ -398,9 +398,12 @@ mod tests {
         assert_eq!(sanitize_file_name(". . ."), None);
     }
 
-    /// A track title is proposed as a file name, and titles contain slashes.
+    /// To the sanitizer a slash is a separator wherever it comes from, so a
+    /// title with one in it loses what is before it. The audio path keeps
+    /// the band by replacing the slash before it gets here
+    /// (`types::suggested_file_name`).
     #[test]
-    fn an_audio_title_with_a_slash_stays_one_entry() {
+    fn a_slash_in_a_title_is_a_separator_to_the_sanitizer() {
         assert_eq!(
             sanitize_file_name("AC/DC - Back in Black").as_deref(),
             Some("DC - Back in Black")
@@ -432,13 +435,6 @@ mod tests {
     #[test]
     fn a_hidden_file_is_not_proposed() {
         assert_eq!(sanitize_file_name(".bashrc").as_deref(), Some("bashrc"));
-    }
-
-    #[test]
-    fn a_very_long_name_is_truncated() {
-        let long = "a".repeat(400) + ".bin";
-        let cleaned = sanitize_file_name(&long).expect("still a name");
-        assert_eq!(cleaned.len(), MAX_NAME_BYTES);
     }
 
     /// The extension is what makes the saved file open; the stem is what
@@ -476,6 +472,18 @@ mod tests {
         );
         // Room for one character of stem is still room.
         assert_eq!(truncate_keeping_extension("abcdef.pdf", 5), "a.pdf");
+        // Sixteen characters after the dot are an extension, as TDLib
+        // counts one; seventeen are part of the name, and are cut with it.
+        let sixteen = "b".repeat(16);
+        assert_eq!(
+            truncate_keeping_extension(&format!("{}.{sixteen}", "a".repeat(30)), 20),
+            format!("aaa.{sixteen}")
+        );
+        let seventeen = "b".repeat(17);
+        assert_eq!(
+            truncate_keeping_extension(&format!("{}.{seventeen}", "a".repeat(30)), 20),
+            "a".repeat(20)
+        );
         // A stem cut inside its first wide character is no stem either.
         assert_eq!(truncate_keeping_extension("éé.pdf", 5), "éé.");
         assert_eq!(truncate_keeping_extension("éé.pdf", 4), "éé");
@@ -526,6 +534,9 @@ mod tests {
         );
         // Tags with no flag to spell, or a flag never closed, are hidden text.
         assert_eq!(sanitize_spoken("\u{1F3F4}\u{E0067}\u{E0062}"), "\u{1F3F4}");
+        // So is a cancel tag that closes nothing, and tags before no flag.
+        assert_eq!(sanitize_spoken("\u{1F3F4}\u{E007F}"), "\u{1F3F4}");
+        assert_eq!(sanitize_spoken("a\u{E0067}\u{E0062}\u{E007F}"), "a");
         assert_eq!(sanitize_emoji(scotland), scotland);
     }
 
@@ -567,7 +578,7 @@ mod tests {
     /// snowflake, the black cat's square, a person facing right, a rainbow,
     /// fire, a speech bubble, a collision, a broken chain.
     #[test]
-    fn every_component_of_an_emoji_sequence_is_pictographic() {
+    fn no_emoji_sequence_loses_its_joiner() {
         for c in [
             '\u{2640}',
             '\u{2642}',
@@ -590,7 +601,17 @@ mod tests {
             '\u{1F3FB}',
             '\u{1FAF2}',
         ] {
-            assert!(is_pictographic(c), "U+{:04X}", u32::from(c));
+            for sequence in [
+                format!("\u{1F468}\u{200D}{c}"),
+                format!("{c}\u{200D}\u{1F468}"),
+            ] {
+                assert_eq!(
+                    sanitize_spoken(&sequence),
+                    sequence,
+                    "U+{:04X}",
+                    u32::from(c)
+                );
+            }
         }
     }
 

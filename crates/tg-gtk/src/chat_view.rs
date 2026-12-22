@@ -3189,9 +3189,9 @@ fn row_render_state(
             let time = tg_summary::bubble_time(msg.date, msg.edit_date > 0);
             let delivery = match &msg.sending_state {
                 SendingState::Pending => Delivery::Sending,
-                SendingState::Failed { .. } => {
-                    Delivery::Failed(tg_summary::failed_send_footer(&inner.prefs.keymap()))
-                }
+                SendingState::Failed { can_retry, .. } => Delivery::Failed(
+                    tg_summary::failed_send_footer(&inner.prefs.keymap(), *can_retry),
+                ),
                 SendingState::Sent if msg.is_outgoing && !msg.is_channel_post => {
                     if facts.is_read_by_recipient {
                         Delivery::Seen

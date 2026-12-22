@@ -485,18 +485,11 @@ mod tests {
 
     fn user(id: UserId, first: &str, last: &str, presence: UserPresence) -> User {
         User {
-            id,
-            first_name: first.into(),
-            last_name: last.into(),
             phone_number: "15550100".into(),
-            usernames: Vec::new(),
-            kind: UserKind::Regular,
             is_online: presence == UserPresence::Online,
             presence,
-            is_premium: false,
             is_contact: true,
-            is_mutual_contact: false,
-            reads_all_group_messages: false,
+            ..crate::types::test_user(id, first, last)
         }
     }
 

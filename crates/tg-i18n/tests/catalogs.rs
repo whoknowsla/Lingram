@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 use fluent_syntax::ast;
@@ -21,17 +22,42 @@ type Messages = BTreeMap<String, BTreeSet<String>>;
 
 struct Parsed {
     variables: BTreeSet<String>,
+    /// The variables whose value appears in the text: all of them but those
+    /// read only to choose a variant (a plural selector).
+    shown: BTreeSet<String>,
     references: BTreeSet<String>,
 }
 
-fn catalogs() -> Vec<(&'static str, Messages)> {
-    tg_i18n::sources()
-        .iter()
-        .map(|(code, files)| (*code, messages(code, files)))
-        .collect()
+/// Every language's messages and the variables each reads, parsed once for
+/// all the tests in this binary.
+fn catalogs() -> &'static [(&'static str, Messages)] {
+    static CATALOGS: LazyLock<Vec<(&'static str, Messages)>> = LazyLock::new(|| {
+        tg_i18n::sources()
+            .iter()
+            .map(|(code, files)| (*code, messages(code, files, |parsed| &parsed.variables)))
+            .collect()
+    });
+    &CATALOGS
 }
 
-fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
+/// Every language's messages and the variables whose value each shows.
+fn shown_catalogs() -> &'static [(&'static str, Messages)] {
+    static SHOWN: LazyLock<Vec<(&'static str, Messages)>> = LazyLock::new(|| {
+        tg_i18n::sources()
+            .iter()
+            .map(|(code, files)| (*code, messages(code, files, |parsed| &parsed.shown)))
+            .collect()
+    });
+    &SHOWN
+}
+
+/// A language's messages, each with the variables `which` picks from what
+/// it and the messages it refers to read.
+fn messages(
+    code: &str,
+    files: &[(&str, &str)],
+    which: fn(&Parsed) -> &BTreeSet<String>,
+) -> Messages {
     let mut parsed: BTreeMap<String, Parsed> = BTreeMap::new();
     for (name, source) in files {
         let resource = fluent_syntax::parser::parse(*source)
@@ -49,6 +75,7 @@ fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
                     );
                     let mut found = Parsed {
                         variables: BTreeSet::new(),
+                        shown: BTreeSet::new(),
                         references: BTreeSet::new(),
                     };
                     let value = message
@@ -81,7 +108,7 @@ fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
                 let found = parsed
                     .get(next)
                     .unwrap_or_else(|| panic!("{code}: {id} refers to missing {next}"));
-                variables.extend(found.variables.iter().cloned());
+                variables.extend(which(found).iter().cloned());
                 stack.extend(found.references.iter().map(String::as_str));
             }
             (id.clone(), variables)
@@ -92,33 +119,38 @@ fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
 fn walk_pattern(pattern: &ast::Pattern<&str>, found: &mut Parsed) {
     for element in &pattern.elements {
         if let ast::PatternElement::Placeable { expression } = element {
-            walk_expression(expression, found);
+            walk_expression(expression, found, true);
         }
     }
 }
 
-fn walk_expression(expression: &ast::Expression<&str>, found: &mut Parsed) {
+/// `shown` is false inside a selector, whose value chooses a variant and is
+/// not itself part of the text.
+fn walk_expression(expression: &ast::Expression<&str>, found: &mut Parsed, shown: bool) {
     match expression {
         ast::Expression::Select { selector, variants } => {
-            walk_inline(selector, found);
+            walk_inline(selector, found, false);
             for variant in variants {
                 walk_pattern(&variant.value, found);
             }
         }
-        ast::Expression::Inline(inline) => walk_inline(inline, found),
+        ast::Expression::Inline(inline) => walk_inline(inline, found, shown),
     }
 }
 
-fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed) {
+fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed, shown: bool) {
     match inline {
         ast::InlineExpression::VariableReference { id } => {
             found.variables.insert(id.name.to_owned());
+            if shown {
+                found.shown.insert(id.name.to_owned());
+            }
         }
         ast::InlineExpression::MessageReference { id, .. } => {
             found.references.insert(id.name.to_owned());
         }
         ast::InlineExpression::FunctionReference { arguments, .. } => {
-            walk_arguments(arguments, found)
+            walk_arguments(arguments, found, shown)
         }
         // A term's own variables are the named arguments it is given, which
         // Fluent only accepts as literals; but its positional arguments are
@@ -126,8 +158,10 @@ fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed) {
         ast::InlineExpression::TermReference {
             arguments: Some(arguments),
             ..
-        } => walk_arguments(arguments, found),
-        ast::InlineExpression::Placeable { expression } => walk_expression(expression, found),
+        } => walk_arguments(arguments, found, shown),
+        ast::InlineExpression::Placeable { expression } => {
+            walk_expression(expression, found, shown)
+        }
         ast::InlineExpression::TermReference {
             arguments: None, ..
         }
@@ -136,12 +170,12 @@ fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed) {
     }
 }
 
-fn walk_arguments(arguments: &ast::CallArguments<&str>, found: &mut Parsed) {
+fn walk_arguments(arguments: &ast::CallArguments<&str>, found: &mut Parsed, shown: bool) {
     for argument in &arguments.positional {
-        walk_inline(argument, found);
+        walk_inline(argument, found, shown);
     }
     for named in &arguments.named {
-        walk_inline(&named.value, found);
+        walk_inline(&named.value, found, shown);
     }
 }
 
@@ -158,7 +192,7 @@ fn english<'a>(catalogs: &'a [(&'static str, Messages)]) -> &'a Messages {
 #[test]
 fn every_language_translates_every_english_message() {
     let catalogs = catalogs();
-    let english = english(&catalogs);
+    let english = english(catalogs);
     for (code, messages) in &catalogs[1..] {
         let missing: Vec<&String> = english
             .keys()
@@ -178,6 +212,57 @@ fn every_language_translates_every_english_message() {
             "{code} has messages English does not: {extra:?}"
         );
     }
+}
+
+/// A translation shows every value English shows. A Turkish message that
+/// dropped `{ $error }` would hide the reason TDLib gave, and every other
+/// test would pass: the call still hands the variable over. A variable
+/// English reads only to choose a form (a plural selector) may go unread.
+#[test]
+fn every_translation_shows_what_english_shows() {
+    let shown = shown_catalogs();
+    let (code, english) = &shown[0];
+    assert_eq!(*code, "en", "the first catalog must be English");
+    for (code, read) in &catalogs()[1..] {
+        let dropped: Vec<String> = english
+            .iter()
+            .flat_map(|(id, variables)| {
+                let translated = read.get(id);
+                variables
+                    .iter()
+                    .filter(move |variable| {
+                        !translated.is_some_and(|read| read.contains(*variable))
+                    })
+                    .map(move |variable| format!("{id}: ${variable}"))
+            })
+            .collect();
+        assert!(
+            dropped.is_empty(),
+            "{code} drops values English shows: {dropped:?}"
+        );
+    }
+}
+
+/// The check above, on a value against a selector: `$count` is shown once
+/// it appears in a variant, and a selector alone shows nothing.
+#[test]
+fn a_selector_alone_shows_no_value() {
+    let source = "\
+shown = { $count ->
+    [one] one file
+   *[other] { NUMBER($count) } files
+}
+chosen = { $count ->
+    [one] a file
+   *[other] files
+}
+named = Saved to { $path }
+";
+    let messages = messages("test", &[("test.ftl", source)], |parsed| &parsed.shown);
+    let shown = |id: &str| messages[id].iter().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(shown("shown"), ["count"]);
+    assert!(shown("chosen").is_empty());
+    assert_eq!(shown("named"), ["path"]);
 }
 
 #[test]
@@ -647,10 +732,30 @@ fn arguments(rest: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn all_calls() -> Vec<Call> {
-    workspace_sources()
+/// Every `t!` call in the workspace's sources, scanned once for all the
+/// tests in this binary.
+fn all_calls() -> &'static [Call] {
+    static CALLS: LazyLock<Vec<Call>> = LazyLock::new(|| {
+        workspace_sources()
+            .iter()
+            .flat_map(|path| calls_in(path, &std::fs::read_to_string(path).unwrap()))
+            .collect()
+    });
+    &CALLS
+}
+
+/// Each call as (message, variables, where), for comparing the scanner's
+/// findings with what a test expects.
+fn summary(calls: &[Call]) -> Vec<(&str, Vec<&str>, &str)> {
+    calls
         .iter()
-        .flat_map(|path| calls_in(path, &std::fs::read_to_string(path).unwrap()))
+        .map(|call| {
+            (
+                call.id.as_str(),
+                call.args.iter().map(String::as_str).collect(),
+                call.at.as_str(),
+            )
+        })
         .collect()
 }
 
@@ -659,7 +764,7 @@ fn every_call_names_an_english_message_and_gives_its_variables() {
     let catalogs = catalogs();
     let mut problems = Vec::new();
     for call in all_calls() {
-        for (code, messages) in &catalogs {
+        for (code, messages) in catalogs {
             let Some(variables) = messages.get(&call.id) else {
                 if *code == "en" {
                     problems.push(format!("{}: no message {}", call.at, call.id));
@@ -680,11 +785,11 @@ fn every_call_names_an_english_message_and_gives_its_variables() {
 
 #[test]
 fn every_english_message_is_used() {
-    let used: BTreeSet<String> = all_calls().into_iter().map(|call| call.id).collect();
+    let used: BTreeSet<&str> = all_calls().iter().map(|call| call.id.as_str()).collect();
     let catalogs = catalogs();
-    let unused: Vec<&String> = english(&catalogs)
+    let unused: Vec<&String> = english(catalogs)
         .keys()
-        .filter(|id| !used.contains(*id) && !INTERNAL.contains(&id.as_str()))
+        .filter(|id| !used.contains(id.as_str()) && !INTERNAL.contains(&id.as_str()))
         .collect();
     assert!(unused.is_empty(), "unused messages: {unused:?}");
 }
@@ -711,8 +816,23 @@ fn the_scanner_reads_names_and_skips_comments() {
 #[cfg(unix)]
 #[test]
 fn only_crate_sources_are_scanned_wherever_the_checkout_is() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scan/src/checkout");
-    let _ = std::fs::remove_dir_all(&root);
+    // Unique to this run: two test runs at once (two checkouts' worth of
+    // `cargo test`, or a coverage build beside an ordinary one) must not
+    // build their trees in the same place. Removed again even when an
+    // assertion fails.
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let scan = RemoveOnDrop(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("scan-{}-{nanos}", std::process::id())),
+    );
+    let root = scan.0.join("src/checkout");
     let crates = root.join("crates");
     for dir in ["a/src/nested", "a/tests", "a/benches", "a/examples"] {
         std::fs::create_dir_all(crates.join(dir)).unwrap();
@@ -758,16 +878,7 @@ macro_rules! forward { ($id:literal) => { t!($id) }; }
 fn f<'a>(x: &'a str) -> String { t!("four", name = x) }
 "####;
     let calls = calls_in(Path::new("x.rs"), text);
-    let found: Vec<(&str, Vec<&str>, &str)> = calls
-        .iter()
-        .map(|call| {
-            (
-                call.id.as_str(),
-                call.args.iter().map(String::as_str).collect(),
-                call.at.as_str(),
-            )
-        })
-        .collect();
+    let found = summary(&calls);
     assert_eq!(
         found,
         [
@@ -789,16 +900,7 @@ let b = t!(r#"hashed"#);
 let s = "\ş"; let c = t!("after", name = s);
 "####;
     let calls = calls_in(Path::new("x.rs"), text);
-    let found: Vec<(&str, Vec<&str>, &str)> = calls
-        .iter()
-        .map(|call| {
-            (
-                call.id.as_str(),
-                call.args.iter().map(String::as_str).collect(),
-                call.at.as_str(),
-            )
-        })
-        .collect();
+    let found = summary(&calls);
     assert_eq!(
         found,
         [

@@ -110,18 +110,10 @@ mod tests {
 
     fn person(presence: UserPresence) -> User {
         User {
-            id: 1,
-            first_name: "Ada".into(),
-            last_name: "Byron".into(),
-            phone_number: String::new(),
-            usernames: Vec::new(),
-            kind: UserKind::Regular,
             is_online: presence == UserPresence::Online,
             presence,
-            is_premium: false,
             is_contact: true,
-            is_mutual_contact: false,
-            reads_all_group_messages: false,
+            ..tg_core::types::test_user(1, "Ada", "Byron")
         }
     }
 

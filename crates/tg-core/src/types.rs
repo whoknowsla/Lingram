@@ -19,9 +19,10 @@ pub type FileId = i32;
 pub type CallId = i32;
 
 /// One ordinary text message, for the tests of the layers that arrange
-/// messages rather than parse them.
-#[cfg(test)]
-pub(crate) fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: bool) -> Message {
+/// messages rather than parse them. With the `test-support` feature the
+/// crates above use it too, so a new field is added in one place.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: bool) -> Message {
     Message {
         id,
         chat_id: 1,
@@ -43,6 +44,63 @@ pub(crate) fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: b
         forward_origin: None,
         reactions: Vec::new(),
         reply_markup: ReplyMarkup::default(),
+    }
+}
+
+/// A person known only by id and names: not a contact, no username, no
+/// phone number, presence unknown. Tests change the fields they are about
+/// with struct update syntax.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_user(id: UserId, first_name: &str, last_name: &str) -> User {
+    User {
+        id,
+        first_name: first_name.into(),
+        last_name: last_name.into(),
+        phone_number: String::new(),
+        usernames: Vec::new(),
+        kind: UserKind::Regular,
+        is_online: false,
+        presence: UserPresence::Unknown,
+        is_premium: false,
+        is_contact: false,
+        is_mutual_contact: false,
+        reads_all_group_messages: false,
+    }
+}
+
+/// A one-to-one chat with person `id`, in no chat list, with nothing in
+/// it and the default permissions. Tests change the fields they are about
+/// with struct update syntax.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_chat(id: ChatId, title: &str) -> Chat {
+    Chat {
+        action_bar: None,
+        id,
+        kind: ChatKind::Private { user_id: id },
+        supergroup_id: 0,
+        basic_group_id: 0,
+        title: title.into(),
+        photo: None,
+        permissions: Default::default(),
+        positions: Vec::new(),
+        last_message: None,
+        draft: None,
+        unread_count: 0,
+        unread_mention_count: 0,
+        unread_reaction_count: 0,
+        last_read_inbox_message_id: 0,
+        last_read_outbox_message_id: 0,
+        is_marked_as_unread: false,
+        is_muted: false,
+        mute_setting: Default::default(),
+        online_member_count: 0,
+        message_auto_delete_time: 0,
+        can_be_deleted_only_for_self: false,
+        can_be_deleted_for_all_users: false,
+        video_chat: None,
+        block_list: None,
+        can_be_reported: false,
+        view_as_topics: false,
     }
 }
 
@@ -4003,6 +4061,70 @@ mod reply_markup_tests {
         assert_eq!(markup.buttons()[0].action, ButtonAction::Buy);
     }
 
+    /// Each kind of button needs the field that says where it goes; one
+    /// without it is unsupported, never a button that opens nothing.
+    #[test]
+    fn a_button_without_its_destination_is_unsupported() {
+        let inline = |kind: Value| {
+            ReplyMarkup::parse(&json!({
+                "@type": "replyMarkupInlineKeyboard",
+                "rows": [[{"text": "Go", "type": kind}]],
+            }))
+            .buttons()[0]
+                .action
+                .clone()
+        };
+        let url = "https://a.example/";
+        for (kind, expected) in [
+            (
+                json!({"@type": "inlineKeyboardButtonTypeUrl", "url": url}),
+                ButtonAction::Url(url.into()),
+            ),
+            (
+                json!({"@type": "inlineKeyboardButtonTypeLoginUrl", "url": url, "id": 1, "forward_text": ""}),
+                ButtonAction::Url(url.into()),
+            ),
+            (
+                json!({"@type": "inlineKeyboardButtonTypeWebApp", "url": url}),
+                ButtonAction::WebApp(url.into()),
+            ),
+            (
+                json!({"@type": "inlineKeyboardButtonTypeUser", "user_id": 42}),
+                ButtonAction::User(42),
+            ),
+        ] {
+            assert_eq!(inline(kind.clone()), expected, "{kind}");
+        }
+        for empty in [
+            json!({"@type": "inlineKeyboardButtonTypeUrl", "url": ""}),
+            json!({"@type": "inlineKeyboardButtonTypeLoginUrl", "url": "", "id": 1}),
+            json!({"@type": "inlineKeyboardButtonTypeWebApp", "url": ""}),
+            json!({"@type": "inlineKeyboardButtonTypeUser", "user_id": 0}),
+        ] {
+            assert!(
+                matches!(inline(empty.clone()), ButtonAction::Unsupported(_)),
+                "{empty}"
+            );
+        }
+        let keyboard = |url: &str| {
+            ReplyMarkup::parse(&json!({
+                "@type": "replyMarkupShowKeyboard",
+                "rows": [[{"text": "Open", "type": {"@type": "keyboardButtonTypeWebApp", "url": url}}]],
+            }))
+            .buttons()[0]
+            .action
+            .clone()
+        };
+        assert_eq!(
+            keyboard(url),
+            ButtonAction::KeyboardWebApp {
+                url: url.into(),
+                button_text: "Open".into(),
+            }
+        );
+        assert!(matches!(keyboard(""), ButtonAction::Unsupported(_)));
+    }
+
     #[test]
     fn a_nameless_button_is_dropped_and_other_markups_carry_no_menu() {
         let markup = ReplyMarkup::parse(&json!({
@@ -4021,6 +4143,117 @@ mod reply_markup_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `setChatPermissions` and `setChatMemberStatus` replace the whole
+    /// object (invariant 70): every field TDLib's schema has is written, and
+    /// each one, set on its own, comes back as it went. The field lists are
+    /// td_api.tl's, so a schema update has to be brought here on purpose.
+    #[test]
+    fn permissions_and_rights_round_trip_field_by_field() {
+        const PERMISSIONS: [&str; 16] = [
+            "can_send_basic_messages",
+            "can_send_audios",
+            "can_send_documents",
+            "can_send_photos",
+            "can_send_videos",
+            "can_send_video_notes",
+            "can_send_voice_notes",
+            "can_send_polls",
+            "can_send_other_messages",
+            "can_add_link_previews",
+            "can_react_to_messages",
+            "can_edit_tag",
+            "can_change_info",
+            "can_invite_users",
+            "can_pin_messages",
+            "can_create_topics",
+        ];
+        const RIGHTS: [&str; 17] = [
+            "can_manage_chat",
+            "can_change_info",
+            "can_post_messages",
+            "can_edit_messages",
+            "can_delete_messages",
+            "can_invite_users",
+            "can_restrict_members",
+            "can_pin_messages",
+            "can_manage_topics",
+            "can_promote_members",
+            "can_manage_video_chats",
+            "can_post_stories",
+            "can_edit_stories",
+            "can_delete_stories",
+            "can_manage_direct_messages",
+            "can_manage_tags",
+            "is_anonymous",
+        ];
+        let fields = |json: &Value| -> std::collections::BTreeSet<String> {
+            json.as_object()
+                .expect("an object")
+                .keys()
+                .filter(|key| *key != "@type")
+                .cloned()
+                .collect()
+        };
+        let none = ChatPermissions::NONE.to_json();
+        assert_eq!(none["@type"], "chatPermissions");
+        assert_eq!(fields(&none), PERMISSIONS.map(String::from).into());
+        for field in PERMISSIONS {
+            let mut json = none.clone();
+            json[field] = true.into();
+            let parsed = ChatPermissions::parse(&json);
+            assert_ne!(parsed, ChatPermissions::NONE, "{field} is not read");
+            assert_eq!(parsed.to_json(), json, "{field}");
+        }
+        let no_rights = ChatAdministratorRights::default().to_json();
+        assert_eq!(no_rights["@type"], "chatAdministratorRights");
+        assert_eq!(fields(&no_rights), RIGHTS.map(String::from).into());
+        for field in RIGHTS {
+            let mut json = no_rights.clone();
+            json[field] = true.into();
+            let parsed = ChatAdministratorRights::parse(&json);
+            assert_ne!(
+                parsed,
+                ChatAdministratorRights::default(),
+                "{field} is not read"
+            );
+            assert_eq!(parsed.to_json(), json, "{field}");
+        }
+
+        // Every status, with what it carries. `can_be_edited` is TDLib's
+        // answer about this account and is not sent back.
+        let rights = ChatAdministratorRights {
+            can_pin_messages: true,
+            can_manage_tags: true,
+            ..Default::default()
+        };
+        let permissions = ChatPermissions {
+            can_send_polls: false,
+            ..ChatPermissions::ALL
+        };
+        for status in [
+            ChatMemberStatus::Creator {
+                is_anonymous: true,
+                is_member: false,
+            },
+            ChatMemberStatus::Administrator {
+                can_be_edited: false,
+                rights,
+            },
+            ChatMemberStatus::Member,
+            ChatMemberStatus::Restricted {
+                is_member: true,
+                restricted_until_date: 1_900_000_000,
+                permissions,
+            },
+            ChatMemberStatus::Left,
+            ChatMemberStatus::Banned {
+                banned_until_date: 1_900_000_000,
+            },
+        ] {
+            assert_eq!(ChatMemberStatus::parse(&status.to_json()), status);
+        }
+    }
 
     fn previewable_message_notification() -> NotificationItem {
         NotificationItem::parse(
@@ -4483,6 +4716,140 @@ mod tests {
             };
             assert_eq!(is_listened, viewed);
         }
+    }
+
+    /// Each kind of media is read with the fields TDLib's schema gives it:
+    /// its own file, length, name and caption, which narration then says.
+    #[test]
+    fn every_media_kind_is_read_with_its_own_fields() {
+        let file = |id: i64| {
+            json!({
+                "@type": "file",
+                "id": id,
+                "size": 2048,
+                "expected_size": 2048,
+                "local": {"path": "", "is_downloading_completed": false, "downloaded_size": 0},
+            })
+        };
+        let caption = json!({"@type": "formattedText", "text": "look", "entities": []});
+        let audio = |title: &str| {
+            json!({
+                "@type": "messageAudio",
+                "audio": {
+                    "@type": "audio",
+                    "duration": 200,
+                    "title": title,
+                    "performer": "Band",
+                    "file_name": "track.mp3",
+                    "audio": file(3),
+                },
+                "caption": caption,
+            })
+        };
+        let cases = [
+            (
+                json!({
+                    "@type": "messageVideo",
+                    "video": {"@type": "video", "duration": 30, "file_name": "clip.mp4", "video": file(1)},
+                    "caption": caption,
+                }),
+                MessageContent::Video {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(1)),
+                    duration: 30,
+                    file_name: "clip.mp4".into(),
+                },
+            ),
+            (
+                json!({
+                    "@type": "messageAnimation",
+                    "animation": {"@type": "animation", "duration": 4, "animation": file(2)},
+                    "caption": caption,
+                }),
+                MessageContent::Animation {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(2)),
+                    duration: 4,
+                },
+            ),
+            (
+                audio("Song"),
+                MessageContent::Audio {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(3)),
+                    duration: 200,
+                    title: "Song".into(),
+                    performer: "Band".into(),
+                },
+            ),
+            (
+                // No title: the file's name stands in for it.
+                audio(""),
+                MessageContent::Audio {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(3)),
+                    duration: 200,
+                    title: "track.mp3".into(),
+                    performer: "Band".into(),
+                },
+            ),
+            (
+                json!({
+                    "@type": "messageDocument",
+                    "document": {"@type": "document", "file_name": "report.pdf", "document": file(4)},
+                    "caption": caption,
+                }),
+                MessageContent::Document {
+                    caption: "look".into(),
+                    file: FileRef::parse(&file(4)),
+                    file_name: "report.pdf".into(),
+                },
+            ),
+            (
+                json!({
+                    "@type": "messageContact",
+                    "contact": {
+                        "@type": "contact",
+                        "phone_number": "+15550100",
+                        "first_name": "Ann",
+                        "last_name": "Lee",
+                        "vcard": "",
+                        "user_id": 7,
+                    },
+                }),
+                MessageContent::Contact(SharedContact {
+                    first_name: "Ann".into(),
+                    last_name: "Lee".into(),
+                    phone_number: "+15550100".into(),
+                    user_id: 7,
+                }),
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(MessageContent::parse(&content), expected, "{content}");
+        }
+        assert_eq!(FileRef::parse(&file(4)).id, 4);
+    }
+
+    #[test]
+    fn only_a_chat_with_oneself_is_saved_messages() {
+        let with = |kind: ChatKind| Chat {
+            kind,
+            ..test_chat(5, "x")
+        };
+        assert!(with(ChatKind::Private { user_id: 5 }).is_saved_messages(5));
+        assert!(!with(ChatKind::Private { user_id: 6 }).is_saved_messages(5));
+        // Before the account's own id is known, nothing is.
+        assert!(!with(ChatKind::Private { user_id: 0 }).is_saved_messages(0));
+        assert!(!with(ChatKind::BasicGroup).is_saved_messages(5));
+    }
+
+    #[test]
+    fn a_list_is_read_item_by_item_and_anything_else_is_empty() {
+        let numbers = |v: &Value| parse_list(v, |item| item.as_i64().unwrap_or(0));
+        assert_eq!(numbers(&json!([1, 2, 3])), [1, 2, 3]);
+        assert!(numbers(&json!({"a": 1})).is_empty());
+        assert!(numbers(&Value::Null).is_empty());
     }
 
     #[test]

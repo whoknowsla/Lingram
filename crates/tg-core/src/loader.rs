@@ -471,7 +471,7 @@ mod tests {
         assert!(loader.apply_initial(&follow, batch).is_none());
         assert!(!loader.is_loading());
         assert_eq!(loader.window.message_count(), 41);
-        assert!(loader.window.newest_loaded);
+        assert!(loader.window.newest_loaded());
     }
 
     #[test]
@@ -481,7 +481,7 @@ mod tests {
         let follow = loader.apply_initial(&req, vec![msg(3), msg(2)]).unwrap();
         assert_eq!(follow.from_message_id, 2);
         assert!(loader.apply_initial(&follow, vec![]).is_none());
-        assert!(loader.window.oldest_loaded);
+        assert!(loader.window.oldest_loaded());
     }
 
     /// A loader used for a second initial load — another scope, or a reload
@@ -492,13 +492,13 @@ mod tests {
     fn a_second_initial_load_replaces_the_first() {
         let mut loader = HistoryLoader::new();
         load_initial(&mut loader, 0, Some(500), (450..=500).map(msg).collect());
-        assert!(loader.window.newest_loaded);
+        assert!(loader.window.newest_loaded());
 
         load_initial(&mut loader, 100, Some(200), (76..=125).map(msg).collect());
         assert_eq!(loader.window.first_message_id(), Some(76));
         assert_eq!(loader.window.last_message_id(), Some(125));
         assert!(
-            !loader.window.newest_loaded,
+            !loader.window.newest_loaded(),
             "the new slice stops short of the present"
         );
     }
@@ -552,6 +552,64 @@ mod tests {
         assert_eq!(req.offset, -(PAGE_SIZE / 2));
     }
 
+    /// A chat read to its end, or one never read, opens at its newest
+    /// message, not around a read marker.
+    #[test]
+    fn a_read_or_never_read_chat_opens_at_its_newest_message() {
+        for (last_read, last) in [(80, 80), (0, 80)] {
+            let mut loader = HistoryLoader::new();
+            let req = loader.begin_initial(last_read, Some(last)).unwrap();
+            assert_eq!((req.from_message_id, req.offset), (0, 0), "{last_read}");
+        }
+    }
+
+    /// The first load stops once the window holds its target, and gives up
+    /// after a bounded number of short pages.
+    #[test]
+    fn the_initial_load_stops_at_its_target_and_its_attempts() {
+        let mut loader = HistoryLoader::new();
+        let req = loader.begin_initial(0, Some(1000)).unwrap();
+        let target = 1000 - INITIAL_TARGET as i64;
+        assert!(loader
+            .apply_initial(&req, ((target + 1)..=1000).rev().map(msg).collect())
+            .is_none());
+        assert_eq!(loader.window.message_count(), INITIAL_TARGET);
+
+        let mut loader = HistoryLoader::new();
+        let mut request = loader.begin_initial(0, Some(1000));
+        let mut next = 1000;
+        let mut asked = 0;
+        while let Some(req) = request.take() {
+            asked += 1;
+            request = loader.apply_initial(&req, vec![msg(next)]);
+            next -= 1;
+        }
+        assert_eq!(asked, INITIAL_MAX_ATTEMPTS);
+    }
+
+    /// A failed request frees the loader for the next one; a failure of a
+    /// request it is not waiting on leaves the one it is waiting on.
+    #[test]
+    fn a_failed_request_frees_the_loader_and_a_stale_failure_does_not() {
+        let mut loader = HistoryLoader::new();
+        load_initial(
+            &mut loader,
+            0,
+            Some(100),
+            (51..=100).rev().map(msg).collect(),
+        );
+        let older = loader.begin_older().expect("an older page");
+        let stale = HistoryRequest {
+            from_message_id: 7,
+            ..older
+        };
+        loader.abort(&stale);
+        assert!(loader.is_loading());
+        loader.abort(&older);
+        assert!(!loader.is_loading());
+        assert_eq!(loader.begin_older(), Some(older));
+    }
+
     #[test]
     fn single_flight_guard() {
         let mut loader = HistoryLoader::new();
@@ -569,13 +627,13 @@ mod tests {
         // Read up to 30 of 60: the slice around the marker stops short of
         // the present, so the newest edge is still open.
         load_initial(&mut loader, 30, Some(60), (1..60).map(msg).collect());
-        assert!(!loader.window.newest_loaded);
+        assert!(!loader.window.newest_loaded());
         let req = loader.begin_newer().unwrap();
         assert_eq!(req.offset, -PAGE_SIZE);
         // The chat's newest message is the one already shown, so this page
         // reaches the present and says so at once.
         loader.apply_newer(&req, vec![msg(59)], Some(59));
-        assert!(loader.window.newest_loaded);
+        assert!(loader.window.newest_loaded());
     }
 
     /// The reported freeze: a hundred unread messages, read one at a time,
@@ -593,7 +651,7 @@ mod tests {
         let slice: Vec<Message> = (76..=125).map(msg).collect();
         assert!(loader.apply_initial(&req, slice).is_none());
         assert!(
-            !loader.window.newest_loaded,
+            !loader.window.newest_loaded(),
             "75 messages are still unloaded ahead of the reader"
         );
         // So the reader can keep going.
@@ -603,12 +661,12 @@ mod tests {
         assert_eq!(req.from_message_id, 125);
         let outcome = loader.apply_newer(&req, (126..=175).map(msg).collect(), Some(200));
         assert!(outcome.delta.structural);
-        assert!(!loader.window.newest_loaded);
+        assert!(!loader.window.newest_loaded());
         let req = loader.begin_newer().expect("and the page after that");
         assert_eq!(req.from_message_id, 175);
         loader.apply_newer(&req, (176..=200).map(msg).collect(), Some(200));
         assert!(
-            loader.window.newest_loaded,
+            loader.window.newest_loaded(),
             "the chat's own newest message arrived, so the present is loaded"
         );
     }
@@ -620,7 +678,7 @@ mod tests {
     fn an_initial_slice_that_reaches_the_present_says_so() {
         let mut loader = HistoryLoader::new();
         load_initial(&mut loader, 100, Some(110), (80..=110).map(msg).collect());
-        assert!(loader.window.newest_loaded);
+        assert!(loader.window.newest_loaded());
         assert!(loader.begin_newer().is_none());
     }
 
@@ -638,7 +696,7 @@ mod tests {
         assert!(!outcome.delta.structural);
         let retry = outcome.retry.expect("a short answer is repeated");
         assert_eq!(retry, req, "repeated verbatim, as the schema asks");
-        assert!(!loader.window.newest_loaded);
+        assert!(!loader.window.newest_loaded());
 
         // The repeat carries the rest, and the budget starts again.
         let outcome = loader.apply_newer(&retry, (126..=175).map(msg).collect(), Some(200));
@@ -654,7 +712,7 @@ mod tests {
     fn repeats_are_bounded_and_settle_without_a_known_newest_message() {
         let mut loader = HistoryLoader::new();
         load_initial(&mut loader, 30, Some(60), (1..60).map(msg).collect());
-        assert!(!loader.window.newest_loaded);
+        assert!(!loader.window.newest_loaded());
         // From here on the scope cannot name its newest message.
         let mut request = loader.begin_newer();
         let mut asks = 0;
@@ -664,7 +722,7 @@ mod tests {
             request = loader.apply_newer(&req, vec![msg(59)], None).retry;
         }
         assert_eq!(asks, EDGE_MAX_ATTEMPTS + 1);
-        assert!(loader.window.newest_loaded);
+        assert!(loader.window.newest_loaded());
         assert!(!loader.is_loading());
     }
 
@@ -685,17 +743,34 @@ mod tests {
             request = loader.apply_newer(&req, vec![msg(125)], Some(200)).retry;
         }
         assert_eq!(asks, EDGE_MAX_ATTEMPTS + 1);
-        assert!(!loader.window.newest_loaded);
+        assert!(!loader.window.newest_loaded());
         assert!(!loader.is_loading());
 
         let req = loader.begin_newer().expect("a later scroll asks again");
         loader.apply_newer(&req, (126..=200).map(msg).collect(), Some(200));
-        assert!(loader.window.newest_loaded);
+        assert!(loader.window.newest_loaded());
     }
 
     /// An older page that adds nothing is repeated the same way, but never
     /// latches: the oldest edge only gates requests, so leaving it open costs
     /// one more ask rather than a silent history.
+    #[test]
+    fn an_older_page_that_adds_nothing_is_repeated_but_never_latches() {
+        let mut loader = HistoryLoader::new();
+        load_initial(&mut loader, 0, Some(60), (10..60).map(msg).collect());
+        let mut request = loader.begin_older();
+        let mut asks = 0;
+        while let Some(req) = request.take() {
+            asks += 1;
+            assert!(asks <= EDGE_MAX_ATTEMPTS + 1, "the repeats must be bounded");
+            request = loader.apply_older(&req, vec![msg(10)]).retry;
+        }
+        assert_eq!(asks, EDGE_MAX_ATTEMPTS + 1);
+        assert!(!loader.window.oldest_loaded());
+        assert!(!loader.is_loading());
+        assert!(loader.begin_older().is_some(), "a later scroll asks again");
+    }
+
     /// A first answer with nothing in it, from a chat whose newest message is
     /// known, used to latch both edges on an empty window: no message to page
     /// from, no page ever asked for, an empty history until the chat was
@@ -709,15 +784,15 @@ mod tests {
                 .apply_initial(&first, vec![])
                 .expect("an empty first answer is repeated");
             assert_eq!(again, first, "repeated verbatim");
-            assert!(!loader.window.oldest_loaded);
-            assert!(!loader.window.newest_loaded);
+            assert!(!loader.window.oldest_loaded());
+            assert!(!loader.window.newest_loaded());
 
             let slice: Vec<Message> = (60..=100).map(msg).collect();
             assert!(loader.apply_initial(&again, slice).is_none());
             assert!(!loader.is_loading());
             assert_eq!(loader.window.first_message_id(), Some(60));
-            assert!(loader.window.newest_loaded);
-            assert!(!loader.window.oldest_loaded);
+            assert!(loader.window.newest_loaded());
+            assert!(!loader.window.oldest_loaded());
             assert!(loader.begin_older().is_some(), "and paging works from it");
         }
     }
@@ -747,8 +822,8 @@ mod tests {
         let first = loader.begin_initial(0, None).unwrap();
         assert!(loader.apply_initial(&first, vec![]).is_none());
         assert!(!loader.is_loading());
-        assert!(loader.window.oldest_loaded);
-        assert!(loader.window.newest_loaded);
+        assert!(loader.window.oldest_loaded());
+        assert!(loader.window.newest_loaded());
     }
 
     #[test]
@@ -757,7 +832,7 @@ mod tests {
         load_initial(&mut loader, 0, Some(60), (10..60).map(msg).collect());
         let req = loader.begin_older().unwrap();
         let outcome = loader.apply_older(&req, vec![]);
-        assert!(loader.window.oldest_loaded);
+        assert!(loader.window.oldest_loaded());
         assert!(outcome.retry.is_none());
         assert!(loader.begin_older().is_none());
     }

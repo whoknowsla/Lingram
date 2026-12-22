@@ -8,55 +8,45 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long any one wait here may take before it is a failure rather than
 /// a hang that stalls CI.
 const WAIT: Duration = Duration::from_secs(30);
 
-/// Polls a future to completion on this thread, without a runtime: what is
-/// being awaited is a task handle of a runtime that may no longer exist.
-/// Bounded like every other wait in this test — nothing is left that is
-/// sure to wake this thread if that handle never completes — so `None`
-/// means the future was still pending at the deadline.
-fn block_on<F: std::future::Future>(future: F, within: Duration) -> Option<F::Output> {
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let deadline = Instant::now() + within;
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return Some(value);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        std::thread::park_timeout(left);
-    }
-}
+/// What is awaited here is a task handle of a runtime that may no longer
+/// exist, so it is polled on this thread, bounded: `None` means it was
+/// still pending at the deadline.
+use tg_core::test_support::block_on;
 
 /// Sets its flag when the task holding it is dropped — which `Runtime::drop`
-/// does for every task still outstanding before it joins the workers.
-struct DroppedWith(Arc<AtomicBool>);
+/// does for every task still outstanding before it joins the workers — and
+/// records whether TDLib's runtime had stopped by then.
+struct DroppedWith {
+    dropped: Arc<AtomicBool>,
+    tdlib_stopped_first: Arc<AtomicBool>,
+}
 
 impl Drop for DroppedWith {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        // A runtime that has stopped hands out no client: the update
+        // channel is closed at once. One still running opens a route that
+        // simply has nothing on it yet.
+        let (_, mut updates) = td_client::TdRuntime::global().create_client();
+        let stopped = matches!(
+            updates.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        );
+        self.tdlib_stopped_first.store(stopped, Ordering::SeqCst);
+        self.dropped.store(true, Ordering::SeqCst);
     }
 }
 
 #[test]
 fn process_global_async_workers_can_be_joined() {
+    // Both process-wide runtimes exist, as in the application, so the order
+    // they are stopped in can be seen (invariant 32).
+    let _ = td_client::TdRuntime::global();
     let task = tg_core::runtime().spawn(async { 42 });
     assert_eq!(tg_core::runtime().block_on(task).expect("worker task"), 42);
 
@@ -64,7 +54,11 @@ fn process_global_async_workers_can_be_joined() {
     // teardown ends it. It says when a worker has started it, so what is
     // torn down below is a task a worker is running, not one still queued.
     let dropped = Arc::new(AtomicBool::new(false));
-    let guard = DroppedWith(Arc::clone(&dropped));
+    let tdlib_stopped_first = Arc::new(AtomicBool::new(false));
+    let guard = DroppedWith {
+        dropped: Arc::clone(&dropped),
+        tdlib_stopped_first: Arc::clone(&tdlib_stopped_first),
+    };
     let (started_tx, started_rx) = mpsc::channel();
     tg_core::runtime().spawn(async move {
         let _guard = guard;
@@ -97,6 +91,12 @@ fn process_global_async_workers_can_be_joined() {
     assert!(
         dropped.load(Ordering::SeqCst),
         "an outstanding task outlived the shutdown: the workers were not joined"
+    );
+    // TDLib first, then the workers: a task torn down with the runtime must
+    // find no TDLib to start a client on.
+    assert!(
+        tdlib_stopped_first.load(Ordering::SeqCst),
+        "the async workers stopped while TDLib still took new clients"
     );
     // The runtime is gone for good, not quietly made again: work handed to
     // it now is cancelled rather than run.
