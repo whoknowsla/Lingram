@@ -302,6 +302,17 @@ impl Announcer {
         }
     }
 
+    /// The last sentence this class said, for a test of what is and is not
+    /// spoken.
+    #[cfg(test)]
+    pub(crate) fn last_said(&self, class: Class) -> Option<String> {
+        self.state
+            .borrow()
+            .last
+            .get(&class)
+            .map(|(_, text)| text.clone())
+    }
+
     fn speaks(&self, class: Class) -> bool {
         tier(class.min_verbosity()) <= tier(self.verbosity.get())
     }

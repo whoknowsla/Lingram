@@ -159,7 +159,12 @@ struct Inner {
     record_button: gtk::Button,
     /// The record button's mouse tooltip, which follows its name.
     record_tooltip: style::Tooltip,
-    /// Shown in place of the composer, explaining why it is gone.
+    /// Stands where the message box would be in a chat that cannot be
+    /// written in: a read-only field holding the reason, so whoever tabs to
+    /// the box to write finds out there why they cannot.
+    restriction_field: gtk::Entry,
+    /// The same reason as plain text, where a button stands in the message
+    /// box's place instead and is the stop there: Join discussion, Unblock.
     restricted_label: gtk::Label,
     /// Replaces the composer when a linked discussion requires membership
     /// before posting. Unlike a status sentence, this remains operable from
@@ -771,9 +776,9 @@ pub fn build(
     composer_box.append(&composer_frame);
     composer_box.append(&record_button);
 
-    // A chat that refuses messages says so where the message box was. The
-    // Status role makes the sentence part of the chat rather than a control
-    // the user has to find.
+    // A chat that refuses messages says so where the message box was: in a
+    // field the user tabs to, or beside the button that puts it right.
+    let restriction_field = restriction_field();
     let restricted_label = gtk::Label::builder()
         .label("")
         .xalign(0.0)
@@ -823,6 +828,7 @@ pub fn build(
     root.append(&bot_revealer);
     root.append(&header_revealer);
     root.append(&composer_box);
+    root.append(&restriction_field);
     root.append(&restricted_label);
     root.append(&discussion_join_button);
     root.append(&unblock_button);
@@ -870,6 +876,7 @@ pub fn build(
         emoji_picker: RefCell::new(None),
         record_button: record_button.clone(),
         record_tooltip,
+        restriction_field,
         restricted_label,
         discussion_join_button: discussion_join_button.clone(),
         unblock_button: unblock_button.clone(),
@@ -1195,6 +1202,18 @@ impl ChatView {
         }
     }
 
+    /// The read-only field that says why this chat has no message box, for
+    /// the shell's focus order — `None` where there is a message box, or a
+    /// button in its place.
+    pub fn restriction_widget(&self) -> Option<gtk::Widget> {
+        Some(self.restriction_field_widget()).filter(|field| field.is_visible())
+    }
+
+    /// That field itself, for installing the one-tab-stop policy.
+    pub fn restriction_field_widget(&self) -> gtk::Widget {
+        self.inner.restriction_field.clone().upcast()
+    }
+
     /// The Attach button, for the shell's focus order — `None` where the
     /// chat allows no attachment, so Tab is never aimed at a hidden widget
     /// (the rule `composer_widget` follows for the message box).
@@ -1361,7 +1380,7 @@ fn close_view(inner: &Rc<Inner>) {
     }
     sync_header_ui(inner);
     sync_composer_text(inner);
-    apply_send_rights(inner, SendRights::default());
+    apply_send_rights(inner, SendRights::default(), false);
     inner
         .title_visual
         .set_label(&t!("chat-view-no-conversation"));
@@ -1505,27 +1524,14 @@ fn current_topic(inner: &Rc<Inner>) -> Option<MessageTopic> {
 
 fn discussion_join_action(inner: &Rc<Inner>) -> Option<DiscussionJoin> {
     inner.discussion.borrow().as_ref()?;
-    let chat = inner.session.store.chat(inner.chat_id.get())?;
-    let group = inner.session.store.supergroup(chat.supergroup_id)?;
-    tg_core::permissions::discussion_join(
-        group.status,
-        group.join_to_send_messages,
-        group.join_by_request,
-    )
+    inner.session.store.discussion_join(inner.chat_id.get())
 }
 
 fn scope_send_rights(inner: &Rc<Inner>, chat: &Chat) -> SendRights {
     let rights = if inner.discussion.borrow().is_none() {
         inner.session.store.send_rights(chat.id)
     } else {
-        let mut status = inner.session.store.member_status(chat);
-        if let Some(group) = inner.session.store.supergroup(chat.supergroup_id) {
-            status = Some(tg_core::permissions::discussion_member_status(
-                group.status,
-                group.join_to_send_messages,
-            ));
-        }
-        tg_core::permissions::send_rights(&chat.kind, chat.permissions, status)
+        inner.session.store.discussion_send_rights(chat.id)
     };
     // A closed topic takes messages only from a topic manager or the person
     // who opened it (`forumTopicInfo.is_closed`). Offering a message box to
@@ -2246,9 +2252,15 @@ fn open_scope(
     inner.chat_id.set(chat_id);
     *inner.discussion.borrow_mut() = discussion;
     *inner.forum_topic.borrow_mut() = forum_topic;
-    inner
-        .composer_view
-        .update_property(&[gtk::accessible::Property::Label(&composer_name(inner))]);
+    // The box, and the field that stands in its place where there is none:
+    // named here, where the scope is settled, and not with each chat update,
+    // because a name set again can be spoken again.
+    for field in [
+        inner.composer_view.upcast_ref::<gtk::Widget>(),
+        inner.restriction_field.upcast_ref(),
+    ] {
+        field.update_property(&[gtk::accessible::Property::Label(&composer_name(inner))]);
+    }
     describe_composer(inner);
     let generation = inner.scope_generation.get() + 1;
     inner.scope_generation.set(generation);
@@ -2321,7 +2333,7 @@ fn open_scope(
     inner.session.open_chat(chat_id);
     // Before the draft and before focus: a chat with no message box must not
     // put focus into one.
-    apply_send_rights(inner, scope_send_rights(inner, &chat));
+    apply_send_rights(inner, scope_send_rights(inner, &chat), true);
 
     // Draft restore before focus, so the announcement follows focus text.
     let draft = match inner.discussion.borrow().as_ref() {
@@ -2439,7 +2451,7 @@ async fn refresh_open_topic(
     if let Some(chat) = inner.session.store.chat(chat_id) {
         sync_conversation_header(inner, &chat);
         // Says the reason itself when the box goes.
-        apply_send_rights(inner, scope_send_rights(inner, &chat));
+        apply_send_rights(inner, scope_send_rights(inner, &chat), false);
     }
     if reopened {
         inner
@@ -2449,13 +2461,13 @@ async fn refresh_open_topic(
 }
 
 /// A channel post carries `reply_info` whenever the channel has a linked
-/// discussion group, which is not the same as this post accepting comments:
-/// the post may have them turned off, or the linked group may be one this
-/// account cannot reach. TDLib settles it in `messageProperties`, and the
-/// answer is only available on request — so the thread is asked for first
-/// and nothing is opened until it says yes. Opening the scope first would
-/// replace the conversation with an empty discussion the user cannot post
-/// in, and Escape would be the only way back out of it.
+/// discussion group, which is not the same as there being anything to do in
+/// this post's comments: they may be turned off, the linked group may be one
+/// this account cannot reach, or it may let this account write nothing under
+/// a post nobody has commented on. `Session::comments_to_open` settles all of
+/// it before anything is opened, so a refusal is one sentence and leaves the
+/// user on the post. Opening the scope first would replace the conversation
+/// with an empty discussion, and Escape would be the only way back out of it.
 fn open_comments(inner: &Rc<Inner>, message: &Message) {
     let Some(reply_info) = message
         .reply_info
@@ -2475,49 +2487,26 @@ fn open_comments(inner: &Rc<Inner>, message: &Message) {
         #[strong]
         inner,
         async move {
-            let properties = inner
+            let answer = inner
                 .session
-                .get_message_properties(source_chat_id, source_message_id)
+                .comments_to_open(source_chat_id, source_message_id)
                 .await;
-            // Before the refusal, not after it: the user may have left this
-            // chat while the request was out, and a refusal spoken about a
-            // post they are no longer on is the stray speech this window
-            // exists to avoid.
+            // Before any answer is spoken, a refusal or a failure too: the
+            // user may have left this chat while the requests were out, and
+            // a sentence about a post they are no longer on is the stray
+            // speech this window exists to avoid.
             if inner.chat_id.get() != source_chat_id || inner.scope_generation.get() != generation {
                 return;
             }
-            match properties {
-                Ok(properties) if properties.can_get_message_thread => {}
-                Ok(_) => {
-                    inner
-                        .announcer
-                        .announce(Class::Info, &t!("chat-view-comments-not-allowed"));
-                    return;
-                }
-                Err(error) => {
+            match answer {
+                Ok(Some(info)) => {
                     inner.announcer.announce(
-                        Class::Urgent,
-                        &t!("chat-view-comments-failed", error = error.to_string()),
+                        Class::Info,
+                        &t!(
+                            "chat-view-comments-opening",
+                            comments = tg_summary::comments_label(reply_info.reply_count)
+                        ),
                     );
-                    return;
-                }
-            }
-            inner.announcer.announce(
-                Class::Info,
-                &t!(
-                    "chat-view-comments-opening",
-                    comments = tg_summary::comments_label(reply_info.reply_count)
-                ),
-            );
-            match inner
-                .session
-                .message_thread(source_chat_id, source_message_id)
-                .await
-            {
-                Ok(info)
-                    if inner.chat_id.get() == source_chat_id
-                        && inner.scope_generation.get() == generation =>
-                {
                     open_discussion(
                         &inner,
                         source_chat_id,
@@ -2525,21 +2514,15 @@ fn open_comments(inner: &Rc<Inner>, message: &Message) {
                         source_preview,
                         reply_info,
                         info,
-                    )
+                    );
                 }
-                Ok(_) => {}
-                // Silent when the user has moved on, for the same reason the
-                // refusal above is: the failure is about a post they left.
-                Err(error)
-                    if inner.chat_id.get() == source_chat_id
-                        && inner.scope_generation.get() == generation =>
-                {
-                    inner.announcer.announce(
-                        Class::Urgent,
-                        &t!("chat-view-comments-failed", error = error.to_string()),
-                    )
-                }
-                Err(_) => {}
+                Ok(None) => inner
+                    .announcer
+                    .announce(Class::Info, &t!("chat-view-comments-not-allowed")),
+                Err(error) => inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-comments-failed", error = error.to_string()),
+                ),
             }
         }
     ));
@@ -2731,9 +2714,13 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
     }
     reconcile(inner, ScrollAnchor::Free);
     if inner.empty_discussion_label.is_visible() {
-        inner
-            .announcer
-            .announce(Class::Info, &t!("chat-view-no-comments-start"));
+        // The invitation to write only where there is a box to write in.
+        let empty = if inner.rights.get().text {
+            t!("chat-view-no-comments-start")
+        } else {
+            t!("chat-view-no-comments")
+        };
+        inner.announcer.announce(Class::Info, &empty);
     }
 
     // Focus: first unread message if any, else the newest row; screen
@@ -2750,16 +2737,7 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
             scroll_to_row(inner, index);
         }
     } else if take_focus {
-        if inner.rights.get().text {
-            inner.composer_view.grab_focus();
-        } else if inner.discussion_join_button.is_visible() {
-            inner.discussion_join_button.grab_focus();
-        } else if inner.unblock_button.is_visible() {
-            inner.unblock_button.grab_focus();
-        } else {
-            // An empty read-only channel has nowhere else to put focus.
-            focus::focus_list(&inner.list);
-        }
+        focus_composer_place(inner);
     }
     // After focus has settled, so the newly focused widget does not cut it
     // off: without it a refused load reads as a chat with no messages.
@@ -2835,7 +2813,7 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
                 // Permissions can change under the open chat — being muted
                 // in a group must take the message box away now, not at the
                 // next open.
-                apply_send_rights(inner, scope_send_rights(inner, &chat));
+                apply_send_rights(inner, scope_send_rights(inner, &chat), false);
                 // Second-device draft: apply only when the composer is not
                 // dirty *and* this conversation is the chat itself. A
                 // discussion thread and a forum topic each have their own
@@ -3052,7 +3030,7 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
         if let Some(row) = inner.list.row_at_index(target as i32) {
             row.grab_focus();
         } else {
-            inner.composer_view.grab_focus();
+            focus_composer_place(inner);
         }
         // The edit's own announcement says the message was deleted too.
         if !edit_ended {
@@ -3960,6 +3938,17 @@ fn set_row_content(
     column.append(bubble);
     column.append(&bar);
     widget_row.set_child(Some(&column));
+}
+
+/// The field a channel the reader cannot post in shows in the message box's
+/// place, for the accessibility fixture.
+pub(crate) fn accessibility_fixture_restriction() -> gtk::Entry {
+    let field = restriction_field();
+    field.set_text(&tg_summary::send_restriction_reason(
+        SendRestriction::ChannelReadOnly,
+    ));
+    field.set_visible(true);
+    field
 }
 
 /// Message rows for the accessibility fixture, built by the same code as the
@@ -7348,7 +7337,7 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
                 }
                 if inner.scope_generation.get() == generation {
                     if let Some(chat) = inner.session.store.chat(chat_id) {
-                        apply_send_rights(&inner, scope_send_rights(&inner, &chat));
+                        apply_send_rights(&inner, scope_send_rights(&inner, &chat), false);
                     }
                 }
             });
@@ -7458,14 +7447,58 @@ fn wire_unblock(inner: &Rc<Inner>) {
     wire_shift_tab_to_history(inner, &inner.unblock_button);
 }
 
+/// The read-only field that stands where the message box would be. An entry,
+/// not a text view: its text is one line however narrow the window, so a
+/// screen reader reads the whole reason on arrival and not its first line.
+/// It is named after the box, which is what the user tabbed there to find,
+/// and says nothing itself about being read-only, because Orca does.
+fn restriction_field() -> gtk::Entry {
+    let field = gtk::Entry::builder()
+        .editable(false)
+        .visible(false)
+        .css_classes(["composer-note"])
+        .build();
+    field.update_property(&[gtk::accessible::Property::Label(&t!("chat-view-composer"))]);
+    field
+}
+
+/// Puts focus where the message box is, or on what stands in its place, or
+/// on the history where the view has neither. Never on the hidden box.
+fn focus_composer_place(inner: &Inner) {
+    if inner.rights.get().text {
+        inner.composer_view.grab_focus();
+    } else if inner.discussion_join_button.is_visible() {
+        inner.discussion_join_button.grab_focus();
+    } else if inner.unblock_button.is_visible() {
+        inner.unblock_button.grab_focus();
+    } else if inner
+        .restriction_field
+        .upcast_ref::<gtk::Widget>()
+        .is_visible()
+    {
+        inner.restriction_field.grab_focus();
+    } else {
+        focus::focus_list(&inner.list);
+    }
+}
+
 /// Applies what the chat allows: no message box at all where the user cannot
-/// write, no recorder where voice notes in particular are refused.
-fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
+/// write, no recorder where voice notes in particular are refused. `opening`
+/// is whether the conversation is only now being shown, which decides whether
+/// a refusal is spoken (`tg_core::permissions::restriction_is_news`).
+fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights, opening: bool) {
     let previous = inner.rights.get();
-    let join_had_focus = inner.discussion_join_button.has_focus();
-    // The unblock takes the message box's place, so focus follows the message
-    // box back when the block is lifted.
-    let unblock_had_focus = inner.unblock_button.has_focus();
+    // What stands in the message box's place hands focus on when it goes:
+    // to the box when it is back, or to whatever replaces it.
+    let stand_ins: [gtk::Widget; 3] = [
+        inner.discussion_join_button.clone().upcast(),
+        inner.unblock_button.clone().upcast(),
+        inner.restriction_field.clone().upcast(),
+    ];
+    let window = view_window(inner);
+    let focused_stand_in = stand_ins
+        .into_iter()
+        .find(|widget| focus::is_within(&window, std::slice::from_ref(widget)));
     inner.rights.set(rights);
     if !rights.voice && inner.recorder.borrow().is_some() {
         cancel_recording(inner);
@@ -7528,31 +7561,41 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
             gtk::accessible::Property::Description(&t!("chat-view-join-discussion-description")),
         ]);
     }
-    match rights.restriction {
-        Some(restriction) => {
-            let reason = if join.is_some() {
-                t!("chat-view-join-discussion-to-comment")
-            } else {
-                tg_summary::send_restriction_reason(restriction)
-            };
-            inner.restricted_label.set_label(&reason);
-            inner.restricted_label.set_visible(true);
-            // Only when it changes: re-entering the same channel should not
-            // repeat the sentence.
-            if previous.restriction != Some(restriction) || previous.text {
-                inner.announcer.announce(Class::Info, &reason);
-            }
+    let reason = rights.restriction.map(|restriction| {
+        if join.is_some() {
+            t!("chat-view-join-discussion-to-comment")
+        } else {
+            tg_summary::send_restriction_reason(restriction)
         }
-        None => {
-            inner.restricted_label.set_visible(false);
-            inner.restricted_label.set_label("");
-        }
+    });
+    // One stop in the message box's place: the button where there is one to
+    // press, otherwise the field holding the reason.
+    let has_button = join.is_some() || blocked_bot.is_some();
+    inner
+        .restriction_field
+        .set_visible(reason.is_some() && !has_button);
+    inner
+        .restricted_label
+        .set_visible(reason.is_some() && has_button);
+    let reason = reason.unwrap_or_default();
+    // Only a new reason: every chat update comes through here, and setting
+    // the text again would move the reading position back to the start.
+    if inner.restriction_field.text() != reason {
+        inner.restriction_field.set_text(&reason);
     }
-    // Focus must never be left inside a widget that has just gone away.
+    inner.restricted_label.set_label(&reason);
+    if tg_core::permissions::restriction_is_news(opening, previous, rights) {
+        inner.announcer.announce(Class::Info, &reason);
+    }
+    // Focus must never be left inside a widget that has just gone away. A
+    // conversation that is closing leaves it to the shell, which is about to
+    // put it in the chat list.
     if !rights.text && inner.composer_view.has_focus() {
         focus_history_edge(inner, false);
-    } else if rights.text && (join_had_focus || unblock_had_focus) {
-        inner.composer_view.grab_focus();
+    } else if inner.chat_id.get() != 0
+        && focused_stand_in.is_some_and(|widget| !widget.is_visible())
+    {
+        focus_composer_place(inner);
     }
 }
 
@@ -9405,6 +9448,128 @@ mod tests {
         });
     }
 
+    /// A session whose database directory cannot be made: the bootstrap
+    /// refuses it before TDLib is given any parameters, so nothing here signs
+    /// in or reaches the network. The scratch directory goes with the guard.
+    fn session_without_an_account(name: &str) -> (tg_core::private_files::Scratch, Arc<Session>) {
+        tg_core::td_disable_logging();
+        let scratch = tg_core::private_files::Scratch::new(name);
+        let taken = scratch.join("taken");
+        tg_core::private_files::create_new_file(&taken).expect("a file in the scratch");
+        let session = Session::start(
+            &tg_core::config::ApiCredentials {
+                api_id: 1,
+                api_hash: String::new(),
+            },
+            taken.join("database"),
+        );
+        (scratch, session)
+    }
+
+    /// A chat that cannot be written in has a read-only field where the
+    /// message box would be, holding the reason, and says nothing on being
+    /// opened. A box that goes while the chat is open is still spoken.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_read_only_chat_holds_its_reason_in_a_field_instead_of_speaking_it() {
+        crate::process_globals::with_gtk(|| {
+            let (_scratch, session) = session_without_an_account("chat-view-read-only");
+            let window = gtk::Window::new();
+            let announcer = Announcer::new(&window);
+            let prefs = crate::prefs::Prefs::in_memory();
+            let audio = crate::audio::Audio::new(&prefs);
+            let view = build(&session, &announcer, &window, &prefs, &audio);
+            window.set_child(Some(&view.root));
+            window.present();
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+
+            let inner = &view.inner;
+            inner.chat_id.set(7);
+            let refused = |restriction| SendRights {
+                text: false,
+                voice: false,
+                restriction: Some(restriction),
+            };
+            let shown = |widget: &gtk::Widget| widget.is_visible();
+            let field = view.restriction_field_widget();
+            let label: gtk::Widget = inner.restricted_label.clone().upcast();
+            let mut wrong = Vec::new();
+            let mut check = |holds: bool, what: &str| {
+                if !holds {
+                    wrong.push(what.to_owned());
+                }
+            };
+
+            apply_send_rights(inner, refused(SendRestriction::ChannelReadOnly), true);
+            check(
+                announcer.last_said(Class::Info).is_none(),
+                "opening a read-only channel is silent",
+            );
+            check(
+                view.restriction_widget().as_ref() == Some(&field),
+                "the field is a tab stop",
+            );
+            check(view.composer_widget().is_none(), "there is no message box");
+            check(!shown(&label), "the reason is not there twice");
+            check(
+                inner.restriction_field.text() == "Only admins can post in this channel",
+                "the field holds the reason",
+            );
+            check(!inner.restriction_field.is_editable(), "it is read-only");
+            check(field.grab_focus(), "it takes focus");
+            check(
+                focus::is_within(&window, std::slice::from_ref(&field)),
+                "focus is in it",
+            );
+
+            // The channel lets the user write: the box takes the field's
+            // place, and the focus that was in it.
+            apply_send_rights(inner, SendRights::default(), false);
+            check(
+                view.restriction_widget().is_none(),
+                "no field beside a message box",
+            );
+            check(
+                focus::is_within(&window, &[inner.composer_view.clone().upcast()]),
+                "focus follows into the message box",
+            );
+            check(
+                announcer.last_said(Class::Info).is_none(),
+                "a box that comes back says nothing here",
+            );
+
+            // And then takes it away again, with the chat open.
+            apply_send_rights(inner, refused(SendRestriction::GroupMuted), false);
+            check(
+                announcer.last_said(Class::Info).as_deref()
+                    == Some("Sending messages is turned off in this group"),
+                "a box that goes in an open chat is spoken",
+            );
+
+            // A block has its button there, which is the one stop.
+            apply_send_rights(
+                inner,
+                refused(SendRestriction::Blocked { bot: false }),
+                true,
+            );
+            check(
+                view.restriction_widget().is_none(),
+                "no field beside the unblock button",
+            );
+            check(shown(&label), "the reason stands beside the button");
+            check(
+                view.composer_widget().as_ref() == Some(inner.unblock_button.upcast_ref()),
+                "the unblock button is the stop",
+            );
+
+            view.shutdown();
+            window.destroy();
+            context.block_on(session.close());
+            assert!(wrong.is_empty(), "not so: {wrong:#?}");
+        });
+    }
+
     /// A surface that is discarded — its account signed out or removed — has
     /// to take its conversation view with it: the widget tree, the voice
     /// player, the sound cues and the closed session. Every handler the view
@@ -9414,20 +9579,7 @@ mod tests {
     #[ignore = "requires a display"]
     fn a_discarded_conversation_view_is_freed() {
         crate::process_globals::with_gtk(|| {
-            // A session whose database directory cannot be made: the
-            // bootstrap refuses it before TDLib is given any parameters, so
-            // nothing here signs in or reaches the network.
-            tg_core::td_disable_logging();
-            let scratch = tg_core::private_files::Scratch::new("chat-view-teardown");
-            let taken = scratch.join("taken");
-            tg_core::private_files::create_new_file(&taken).expect("a file in the scratch");
-            let session = Session::start(
-                &tg_core::config::ApiCredentials {
-                    api_id: 1,
-                    api_hash: String::new(),
-                },
-                taken.join("database"),
-            );
+            let (_scratch, session) = session_without_an_account("chat-view-teardown");
 
             // The shell window, which outlives every surface built on it.
             let window = gtk::Window::new();

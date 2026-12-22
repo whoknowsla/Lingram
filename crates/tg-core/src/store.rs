@@ -563,6 +563,37 @@ impl Store {
         }
     }
 
+    /// What the user may send in a channel post's comments, which are a
+    /// thread in the linked discussion group `chat_id`: the group's own
+    /// rules, except that some groups take comments from people outside them
+    /// (`permissions::discussion_member_status`). Never the block list or a
+    /// secret chat's state, which no group has.
+    pub fn discussion_send_rights(&self, chat_id: ChatId) -> crate::permissions::SendRights {
+        let Some(chat) = self.with_chat(chat_id, RightsFacts::of) else {
+            return crate::permissions::SendRights {
+                text: false,
+                voice: false,
+                restriction: None,
+            };
+        };
+        let status = self.supergroup(chat.supergroup_id).map(|group| {
+            crate::permissions::discussion_member_status(group.status, group.join_to_send_messages)
+        });
+        crate::permissions::send_rights(&chat.kind, chat.permissions, status)
+    }
+
+    /// How to join the discussion group behind a channel post's comments,
+    /// where it takes comments only from its members and the user is not one.
+    pub fn discussion_join(&self, chat_id: ChatId) -> Option<crate::permissions::DiscussionJoin> {
+        let chat = self.with_chat(chat_id, RightsFacts::of)?;
+        let group = self.supergroup(chat.supergroup_id)?;
+        crate::permissions::discussion_join(
+            group.status,
+            group.join_to_send_messages,
+            group.join_by_request,
+        )
+    }
+
     /// What the Attach menu may offer here. The poll rule needs to know who
     /// the other party in a private chat is, so it is resolved from the user
     /// cache rather than guessed.
@@ -1174,6 +1205,63 @@ mod tests {
         assert!(!rights.voice);
         assert!(writer.set_refuses_voice_notes(3, false));
         assert!(store.send_rights(7).voice);
+    }
+
+    /// A discussion group's comments follow the group's own rules, but a
+    /// group that does not ask for membership takes them from outside.
+    #[test]
+    fn a_discussion_answers_for_comments_not_for_the_group() {
+        use crate::permissions::{DiscussionJoin, SendRestriction};
+        let (store, writer) = StoreWriter::for_test();
+        let group = |members_only: bool, by_request: bool| {
+            Supergroup::parse(&serde_json::json!({
+                "id": 9,
+                "status": {"@type": "chatMemberStatusLeft"},
+                "join_to_send_messages": members_only,
+                "join_by_request": by_request,
+            }))
+        };
+        let chat = |can_send: bool| {
+            Chat::parse(&serde_json::json!({
+                "id": -1009,
+                "title": "Discussion",
+                "type": {
+                    "@type": "chatTypeSupergroup",
+                    "supergroup_id": 9,
+                    "is_channel": false,
+                },
+                "permissions": {"can_send_basic_messages": can_send},
+            }))
+        };
+
+        // Not in the store: nothing to write into, and nothing to join.
+        assert!(!store.discussion_send_rights(-1009).text);
+        assert_eq!(store.discussion_join(-1009), None);
+
+        writer.upsert_chat(chat(true));
+        writer.upsert_supergroup(group(false, false));
+        assert!(!store.send_rights(-1009).text);
+        assert!(store.discussion_send_rights(-1009).text);
+        assert_eq!(store.discussion_join(-1009), None);
+
+        writer.upsert_supergroup(group(true, false));
+        assert_eq!(
+            store.discussion_send_rights(-1009).restriction,
+            Some(SendRestriction::NotMember)
+        );
+        assert_eq!(store.discussion_join(-1009), Some(DiscussionJoin::Join));
+        writer.upsert_supergroup(group(true, true));
+        assert_eq!(store.discussion_join(-1009), Some(DiscussionJoin::Request));
+
+        // Nobody may write: outside the group or not, and joining is no way
+        // round it.
+        writer.upsert_chat(chat(false));
+        writer.upsert_supergroup(group(false, false));
+        assert_eq!(
+            store.discussion_send_rights(-1009).restriction,
+            Some(SendRestriction::GroupMuted)
+        );
+        assert_eq!(store.discussion_join(-1009), None);
     }
 
     #[test]

@@ -163,7 +163,7 @@ lands on something that does nothing.
 10. **Emoji picker**.
 11. **Message**, the message box. In its place there may be a
     **Join discussion** or **Unblock user** button, or, in a chat you cannot
-    write in, a sentence saying why (see
+    write in, a read-only **Message** field saying why (see
     [Chats you cannot write in](chats.md#chats-you-cannot-write-in)).
 12. **Record voice message**: present only where voice messages are allowed,
     and not in a chat with someone whose privacy settings refuse voice

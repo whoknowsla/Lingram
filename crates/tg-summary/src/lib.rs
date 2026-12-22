@@ -1425,8 +1425,9 @@ pub fn player_button_description(has_speed_control: bool) -> String {
     }
 }
 
-/// Why a chat has no message box. One sentence, because it is both the
-/// visible text and what the screen reader says on entering the chat.
+/// Why a chat has no message box. One sentence, because it is the whole text
+/// of the read-only field in the box's place, and what is spoken when the box
+/// goes from a chat that is open.
 pub fn send_restriction_reason(restriction: SendRestriction) -> String {
     match restriction {
         SendRestriction::ChannelReadOnly => t!("content-restricted-channel"),

@@ -106,7 +106,14 @@ struct RuntimeInner {
     stopping: AtomicBool,
     responses: Mutex<HashMap<u64, Pending>>,
     sessions: Mutex<HashMap<i32, mpsc::UnboundedSender<Value>>>,
+    /// What answers in TDLib's place, for a [`TdHandle::scripted`] handle.
+    #[cfg(any(test, feature = "test-support"))]
+    script: OnceLock<Script>,
 }
+
+/// Answers a request the way TDLib would.
+#[cfg(any(test, feature = "test-support"))]
+type Script = Box<dyn Fn(&Value) -> Value + Send + Sync>;
 
 impl RuntimeInner {
     fn new() -> Self {
@@ -116,6 +123,8 @@ impl RuntimeInner {
             stopping: AtomicBool::new(false),
             responses: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            script: OnceLock::new(),
         }
     }
 
@@ -322,6 +331,20 @@ impl TdHandle {
         }
     }
 
+    /// A handle whose plain requests are answered by `script`, given each
+    /// request and returning the object TDLib would, and nothing reaches
+    /// TDLib: for tests of an operation made of several requests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn scripted(script: impl Fn(&Value) -> Value + Send + Sync + 'static) -> TdHandle {
+        let inner = RuntimeInner::new();
+        let _ = inner.script.set(Box::new(script));
+        TdHandle {
+            client_id: NO_CLIENT,
+            inner: Arc::new(inner),
+        }
+    }
+
     /// Sends a raw JSON request and awaits the correlated response.
     /// The `@extra` field is managed here; callers must not set it.
     pub async fn send_raw(&self, mut request: Value) -> TdResult<Value> {
@@ -374,6 +397,13 @@ impl TdHandle {
     }
 
     fn send_plain(&self, request: &Value) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(script) = self.inner.script.get() {
+            let mut answer = script(request);
+            answer["@extra"] = request["@extra"].clone();
+            deliver(&self.inner, answer);
+            return;
+        }
         let payload = CString::new(serde_json::to_vec(request).expect("serializable request"))
             .expect("TDLib JSON contains no NUL bytes");
         // SAFETY: a NUL-terminated JSON object, alive for the whole call, to

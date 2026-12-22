@@ -461,6 +461,27 @@ def assert_tree(root) -> None:
     if not any("valid card number" in status_text(node) for node in statuses):
         raise AssertionError("card validation problem is not exposed as a live status")
 
+    # The field in the message box's place where a chat cannot be written in:
+    # a text field named like the box, holding the reason, that Orca reads as
+    # read only (`AXUtilitiesState.is_read_only`: the state itself, or a text
+    # that is not editable). The fixture's writable box carries the same name.
+    refusals = [
+        node
+        for node in by_name["Message"]
+        if text_contents(node) == "Only admins can post in this channel"
+    ]
+    if len(refusals) != 1:
+        raise AssertionError(
+            f"the reason a chat cannot be written in is not one field: {len(refusals)}"
+        )
+    refusal = refusals[0]
+    if refusal.get_role_name() not in ("text", "entry"):
+        raise AssertionError(f"that reason is a {refusal.get_role_name()!r}, not a text field")
+    if not state(refusal, Atspi.StateType.FOCUSABLE):
+        raise AssertionError("the reason a chat cannot be written in is not a tab stop")
+    if state(refusal, Atspi.StateType.EDITABLE):
+        raise AssertionError("the reason a chat cannot be written in can be typed over")
+
     for name in ("Chat list", "Message history", "Poll answers", "Shortcut categories"):
         description = by_name[name][0].get_description() or ""
         if "Tab" not in description:

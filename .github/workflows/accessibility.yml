@@ -115,4 +115,4 @@ jobs:
             --skip measure_ --skip probe_ --skip installed_libmpv \
             --skip webkit:: --skip web_window::live_tests | tee "$log"
           passed="$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log" | awk '{ total += $1 } END { print total + 0 }')"
-          test "$passed" -eq 16 || { echo "::error::expected 16 display tests to pass, $passed did; update the count when a display test is added or removed"; exit 1; }
+          test "$passed" -eq 17 || { echo "::error::expected 17 display tests to pass, $passed did; update the count when a display test is added or removed"; exit 1; }

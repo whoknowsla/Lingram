@@ -24,7 +24,7 @@ use crate::composer::EditText;
 use crate::config::ApiCredentials;
 use crate::events::{EventFilter, EventHub};
 use crate::links::{ChatInvite, ChatJoin, MessageLinkTarget, TelegramLink};
-use crate::loader::HistoryRequest;
+use crate::loader::{HistoryLoader, HistoryRequest};
 use crate::mentions::MentionCandidate;
 use crate::payment;
 use crate::reducer::{self, BootstrapConfig, MessageCache, Reducer};
@@ -250,15 +250,21 @@ impl Session {
     /// TDLib cannot be reached. No reducer runs; the store stays empty.
     #[cfg(test)]
     pub(crate) fn refusing() -> Session {
+        Session::over(TdHandle::refusing(), Arc::new(Store::default()))
+    }
+
+    /// A session over a test's own handle and store, with no reducer.
+    #[cfg(test)]
+    pub(crate) fn over(handle: TdHandle, store: Arc<Store>) -> Session {
         Session {
-            store: Arc::new(Store::default()),
+            store,
             hub: EventHub::default(),
             auth_rx: watch::channel(AuthState::Closed).1,
             connection_rx: watch::channel(ConnectionState::Connecting).1,
             protection_rx: watch::channel(StorageProtection::Unknown).1,
             database_rx: watch::channel(DatabaseState::Opening).1,
             database_retry: Arc::new(tokio::sync::Notify::new()),
-            handle: TdHandle::refusing(),
+            handle,
             messages: Arc::new(Mutex::new(MessageCache::default())),
             download_locks: files::DownloadLocks::default(),
             logged_out: Arc::new(AtomicBool::new(false)),

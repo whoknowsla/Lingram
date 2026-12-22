@@ -328,6 +328,10 @@ fn build(app: &adw::Application) {
     composer_bar.append(&composer_field);
     composer_bar.append(&record);
     conversation.append(&composer_bar);
+    // What a chat that cannot be written in shows in that bar's place, from
+    // the real builder. Never both at once in the running app; both here, so
+    // that each is checked.
+    conversation.append(&crate::chat_view::accessibility_fixture_restriction());
     root.append(&sidebar);
     root.append(&conversation);
 

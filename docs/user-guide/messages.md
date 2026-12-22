@@ -405,8 +405,11 @@ you to the channel post.
 - If you must join the channel's discussion group before you can comment, a
   **Join discussion** or **Request to join discussion** button takes the place
   of the message box.
-- If the post does not accept comments, Lingram says
-  **Comments are not allowed on this post**.
+- If you may read the comments but not write any, a read-only **Comment**
+  field takes the place of the message box and says why.
+- If the post does not accept comments, or has none yet and you may not write
+  one, Lingram says **Comments are not allowed on this post** and you stay on
+  the post.
 
 ## Mentions and bot commands
 
