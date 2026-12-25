@@ -10,7 +10,7 @@ use gtk::gio;
 use gtk::prelude::*;
 use tg_core::localtime::HourCycle;
 
-use crate::prefs::Prefs;
+use crate::prefs::{ListenerId, Prefs};
 
 /// Where GNOME, and the desktops that follow its settings, keep the clock
 /// chosen in their own date and time settings.
@@ -79,6 +79,18 @@ impl DrawnClock {
     }
 }
 
+/// Runs `redraw` each time the clock in force changes, and on no other
+/// change of a preference, until the listener is disconnected. A surface
+/// with a preference listener already asks a [`DrawnClock`] there instead.
+pub(crate) fn on_change(prefs: &Prefs, redraw: impl Fn() + 'static) -> ListenerId {
+    let clock = DrawnClock::new();
+    prefs.connect_changed_until(move |_| {
+        if clock.changed() {
+            redraw();
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -110,19 +122,23 @@ mod tests {
             prefs.update(|settings| settings.time_format = TimeFormat::TwentyFourHour);
             install(&prefs);
             let drawn: Rc<RefCell<Vec<HourCycle>>> = Rc::default();
-            prefs.connect_changed({
+            let listener = on_change(&prefs, {
                 let drawn = Rc::clone(&drawn);
-                let clock = DrawnClock::new();
-                move |_| {
-                    if clock.changed() {
-                        drawn.borrow_mut().push(tg_summary::hour_cycle());
-                    }
-                }
+                move || drawn.borrow_mut().push(tg_summary::hour_cycle())
             });
             prefs.update(|settings| settings.time_format = TimeFormat::TwelveHour);
             prefs.update(|settings| settings.sound_cues = !settings.sound_cues);
             prefs.update(|settings| settings.time_format = TimeFormat::TwentyFourHour);
             assert_eq!(*drawn.borrow(), [Twelve, TwentyFour]);
+
+            prefs.disconnect(listener);
+            prefs.update(|settings| settings.time_format = TimeFormat::TwelveHour);
+            prefs.update(|settings| settings.time_format = TimeFormat::TwentyFourHour);
+            assert_eq!(
+                drawn.borrow().len(),
+                2,
+                "a surface that is gone is left alone"
+            );
         });
     }
 }

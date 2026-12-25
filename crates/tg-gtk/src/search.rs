@@ -90,13 +90,9 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, prefs: &Prefs) -> Se
 
     // Results left in the list say when each chat's last message came, so a
     // change of clock redraws them. The listener goes with the list.
-    let listener = prefs.connect_changed_until({
+    let listener = crate::clock::on_change(prefs, {
         let inner = Rc::downgrade(&inner);
-        let clock = crate::clock::DrawnClock::new();
-        move |_| {
-            if !clock.changed() {
-                return;
-            }
+        move || {
             if let Some(inner) = inner.upgrade() {
                 redraw_results(&inner);
             }

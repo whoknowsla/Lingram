@@ -266,18 +266,17 @@ pub fn build(
 
     // Every row says when its last message came, so a change of clock
     // redraws them, each in place: the list keeps its rows and its focus.
-    prefs.connect_changed({
+    // The listener goes with the list.
+    let listener = crate::clock::on_change(prefs, {
         let controller = Rc::downgrade(&controller);
-        let clock = crate::clock::DrawnClock::new();
-        move |_| {
-            if !clock.changed() {
-                return;
-            }
+        move || {
             if let Some(controller) = controller.upgrade() {
                 controller.refresh_all_rows();
             }
         }
     });
+    let listening = prefs.clone();
+    list.connect_destroy(move |_| listening.disconnect(listener));
 
     // Weak, here and on the scroller below: the controller owns the list, so
     // a strong reference from the list's own handlers would be a cycle that
