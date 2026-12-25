@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::account::NetworkKind;
 use crate::contacts::ContactSort;
+use crate::localtime::HourCycle;
 use crate::shortcuts::Overrides;
 use crate::types::UserId;
 use tg_i18n::t;
@@ -49,6 +50,43 @@ pub enum ColorScheme {
     System,
     Light,
     Dark,
+}
+
+/// Which clock times of day are written and read out in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimeFormat {
+    /// Whatever the desktop, or failing that the locale, uses.
+    #[default]
+    System,
+    TwelveHour,
+    TwentyFourHour,
+}
+
+impl TimeFormat {
+    pub const ALL: [TimeFormat; 3] = [
+        TimeFormat::System,
+        TimeFormat::TwelveHour,
+        TimeFormat::TwentyFourHour,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            TimeFormat::System => t!("core-time-format-system"),
+            TimeFormat::TwelveHour => t!("core-time-format-twelve-hour"),
+            TimeFormat::TwentyFourHour => t!("core-time-format-twenty-four-hour"),
+        }
+    }
+
+    /// The clock in force, `system` being the one the system uses
+    /// ([`HourCycle::of_system`]).
+    pub fn hour_cycle(self, system: HourCycle) -> HourCycle {
+        match self {
+            TimeFormat::System => system,
+            TimeFormat::TwelveHour => HourCycle::Twelve,
+            TimeFormat::TwentyFourHour => HourCycle::TwentyFour,
+        }
+    }
 }
 
 /// A remembered media device. An empty `id` means "follow the system
@@ -179,6 +217,9 @@ pub struct AppSettings {
     /// Announcement verbosity tier.
     pub verbosity: Verbosity,
     pub color_scheme: ColorScheme,
+    /// The clock times of day are written in: 12-hour, 24-hour, or the
+    /// system's.
+    pub time_format: TimeFormat,
     /// Multiplier applied to message text (1.0 = the system size).
     pub font_scale: f64,
     /// Enter sends the message; when false, Enter inserts a newline and
@@ -246,6 +287,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             sound_cues,
             verbosity,
             color_scheme,
+            time_format,
             font_scale,
             send_by_enter,
             mark_read_on_scroll,
@@ -264,6 +306,7 @@ impl<'de> Deserialize<'de> for AppSettings {
         read_field(&fields, &["sound_cues"], sound_cues);
         read_field(&fields, &["verbosity"], verbosity);
         read_field(&fields, &["color_scheme"], color_scheme);
+        read_field(&fields, &["time_format"], time_format);
         read_field(&fields, &["font_scale"], font_scale);
         read_field(&fields, &["send_by_enter"], send_by_enter);
         read_field(&fields, &["mark_read_on_scroll"], mark_read_on_scroll);
@@ -342,6 +385,7 @@ impl Default for AppSettings {
             sound_cues: true,
             verbosity: Verbosity::default(),
             color_scheme: ColorScheme::default(),
+            time_format: TimeFormat::default(),
             font_scale: 1.0,
             send_by_enter: true,
             mark_read_on_scroll: true,
@@ -495,6 +539,7 @@ mod tests {
             sound_cues: false,
             verbosity: Verbosity::Verbose,
             color_scheme: ColorScheme::Dark,
+            time_format: TimeFormat::TwelveHour,
             font_scale: 1.4,
             send_by_enter: false,
             mark_read_on_scroll: false,
@@ -568,6 +613,21 @@ mod tests {
             serde_json::from_str(r#"{"sound_cues": false}"#).expect("older file reads");
         assert_eq!(settings.language, None);
         assert!(!settings.sound_cues);
+    }
+
+    /// Out of the box, and for a file written before the setting existed,
+    /// the system's clock is used; a choice holds whatever the system says.
+    #[test]
+    fn times_follow_the_systems_clock_until_one_is_chosen() {
+        use HourCycle::{Twelve, TwentyFour};
+        let older: AppSettings =
+            serde_json::from_str(r#"{"sound_cues": false}"#).expect("older file reads");
+        assert_eq!(older.time_format, TimeFormat::System);
+        for system in [Twelve, TwentyFour] {
+            assert_eq!(TimeFormat::System.hour_cycle(system), system);
+            assert_eq!(TimeFormat::TwelveHour.hour_cycle(system), Twelve);
+            assert_eq!(TimeFormat::TwentyFourHour.hour_cycle(system), TwentyFour);
+        }
     }
 
     /// Each account keeps its own answer for each network: the file is

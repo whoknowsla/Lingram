@@ -164,6 +164,9 @@ The Flatpak has everything the other forms of a release have, with these excepti
   included.
 - It keeps its own accounts and settings, separate from a copy installed
   any other way.
+- With **Time format** on **Follow the system**, it cannot see a clock chosen
+  in your desktop's settings and uses the one usual for your region. If that
+  is not the one you want, choose it in Settings > Appearance.
 
 ## Installing
 

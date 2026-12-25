@@ -198,8 +198,9 @@ Text, safety and platform:
   portal's answer into the real path to read out.
 - `image.rs`: reading a picture's declared size before anything decodes it.
 - `appearance.rs`: which of Telegram's seven colours a chat or sender uses.
-- `localtime.rs`: calendar arithmetic in the process time zone; the only
-  place that calls `localtime_r`.
+- `localtime.rs`: calendar arithmetic in the process time zone, and whether
+  the locale uses the 12-hour or the 24-hour clock; the only place that
+  calls the C library for either.
 - `shortcuts.rs`: the configurable-shortcut registry (see
   [keyboard shortcuts for developers](keyboard-shortcuts.md)).
 
@@ -214,6 +215,8 @@ module comment).
 - `src/lib.rs`: narrations and previews (for example `chat_row_label`,
   `message_row_label`, `content_summary`, `content_details`,
   `format_duration`, `format_size`).
+- `src/clock.rs`: how a time of day is written, on the 12-hour or the
+  24-hour clock in force (invariant 189).
 - `src/shortcuts.rs`: shortcut command and category names, and how a key
   combination is said, always built from the keymap in force.
 
@@ -236,6 +239,8 @@ Application shell and accounts:
   state.
 - `restart.rs`: restarting Lingram after a language change.
 - `prefs.rs`: the live view of Lingram's own preferences.
+- `clock.rs`: puts the 12-hour or the 24-hour clock in force, from the
+  preference or the system, and tells surfaces when to redraw their times.
 - `busy.rs`: "a call is running" as one shared fact.
 
 Lists and conversations:

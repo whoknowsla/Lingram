@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use glib::clone;
 use tg_core::settings::{
-    nearest_playback_speed, AppSettings, ColorScheme, Verbosity, PLAYBACK_SPEEDS,
+    nearest_playback_speed, AppSettings, ColorScheme, TimeFormat, Verbosity, PLAYBACK_SPEEDS,
 };
 use tg_i18n::t;
 
-use super::{action_row, category, Category, Ctx};
+use super::{action_row, category, Category, ChoiceRow, Ctx};
 use crate::announcer::Class;
 
 /// How long the text size has to stay put before it is applied.
@@ -37,6 +37,26 @@ fn position_or<T: PartialEq>(options: &[T], value: &T, default: &T) -> u32 {
         .position(|option| option == value)
         .or_else(|| options.iter().position(|option| option == default))
         .unwrap_or(0) as u32
+}
+
+/// The clock choice: which of 12-hour, 24-hour and the system's times are
+/// written on, named "Time format" by a persistent label.
+fn time_format_choice(selected: TimeFormat) -> (ChoiceRow, gtk::DropDown) {
+    let labels: Vec<String> = TimeFormat::ALL.iter().map(|f| f.label()).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    super::choice_row(
+        &t!("settings-appearance-time-format"),
+        &t!("settings-appearance-time-format-subtitle"),
+        &labels,
+        position_or(&TimeFormat::ALL, &selected, &TimeFormat::default()),
+    )
+}
+
+/// The clock choice as the accessibility fixture shows it, built by the real
+/// builder with nothing chosen yet.
+pub(super) fn time_format_fixture() -> gtk::Box {
+    let (choice, _) = time_format_choice(TimeFormat::default());
+    choice.widget().clone()
 }
 
 pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
@@ -81,6 +101,24 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
                 return;
             };
             ctx.prefs.update(|settings| settings.color_scheme = value);
+        }
+    ));
+
+    // Applied at once: every surface redraws its times when the clock in
+    // force changes (`crate::clock`).
+    let (time_format_row, time_format) = time_format_choice(settings.time_format);
+    row.add_row(time_format_row.widget());
+    time_format.connect_selected_notify(clone!(
+        #[strong]
+        ctx,
+        move |combo| {
+            if ctx.syncing.get() {
+                return;
+            }
+            let Some(value) = TimeFormat::ALL.get(combo.selected() as usize).copied() else {
+                return;
+            };
+            ctx.prefs.update(|settings| settings.time_format = value);
         }
     ));
 
@@ -155,6 +193,8 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
             #[weak]
             scheme,
             #[weak]
+            time_format,
+            #[weak]
             scale,
             #[weak]
             split_view,
@@ -163,6 +203,11 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
                     &ColorScheme::ALL,
                     &settings.color_scheme,
                     &ColorScheme::default(),
+                ));
+                time_format.set_selected(position_or(
+                    &TimeFormat::ALL,
+                    &settings.time_format,
+                    &TimeFormat::default(),
                 ));
                 scale.set_value(settings.font_scale);
                 split_view.set_active(settings.split_view);

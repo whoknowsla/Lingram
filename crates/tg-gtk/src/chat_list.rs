@@ -264,6 +264,21 @@ pub fn build(
         selection: RefCell::new(Selection::default()),
     });
 
+    // Every row says when its last message came, so a change of clock
+    // redraws them, each in place: the list keeps its rows and its focus.
+    prefs.connect_changed({
+        let controller = Rc::downgrade(&controller);
+        let clock = crate::clock::DrawnClock::new();
+        move |_| {
+            if !clock.changed() {
+                return;
+            }
+            if let Some(controller) = controller.upgrade() {
+                controller.refresh_all_rows();
+            }
+        }
+    });
+
     // Weak, here and on the scroller below: the controller owns the list, so
     // a strong reference from the list's own handlers would be a cycle that
     // outlives the surface. `ChatList` and the event task hold it.
@@ -1472,6 +1487,16 @@ impl Controller {
         };
         if let Some(chat) = self.session.store.chat(chat_id) {
             self.refresh_row_widget(index, &chat);
+        }
+    }
+
+    /// Redraws every row in place, for a change that touches them all.
+    fn refresh_all_rows(&self) {
+        let ids = self.order.borrow().clone();
+        for (index, chat_id) in ids.into_iter().enumerate() {
+            if let Some(chat) = self.session.store.chat(chat_id) {
+                self.refresh_row_widget(index, &chat);
+            }
         }
     }
 

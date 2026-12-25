@@ -368,9 +368,11 @@ settings-proxy-added = Proxy added and in use
 ## Appearance.
 
 settings-appearance-title = Appearance
-settings-appearance-subtitle = Theme, message text size, and where conversations open
+settings-appearance-subtitle = Theme, time format, message text size, and where conversations open
 settings-appearance-theme = Theme
 settings-appearance-theme-subtitle = Light, dark, or whatever the desktop uses
+settings-appearance-time-format = Time format
+settings-appearance-time-format-subtitle = The clock message times and other times of day are written in
 settings-appearance-text-size = Message text size
 settings-appearance-text-size-subtitle = A multiplier applied to the conversation
 settings-appearance-split-view = Split view: conversations in their own window

@@ -63,6 +63,14 @@ chats-message-not-seen = Görülmedi
 
 chats-day-today = Bugün
 chats-day-yesterday = Dün
+chats-clock-twelve-hour = { $period ->
+    [am] ÖÖ { $hour }:{ $minute }
+   *[pm] ÖS { $hour }:{ $minute }
+}
+chats-clock-twelve-hour-seconds = { $period ->
+    [am] ÖÖ { $hour }:{ $minute }:{ $second }
+   *[pm] ÖS { $hour }:{ $minute }:{ $second }
+}
 chats-time-today = bugün saat { $time }
 chats-time-yesterday = dün saat { $time }
 chats-date = { $day } { $month } { $year }

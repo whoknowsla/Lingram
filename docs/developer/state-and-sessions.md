@@ -256,7 +256,8 @@ refusing to start if another user owns it.
 ### settings.json
 
 `AppSettings` in `crates/tg-core/src/settings.rs` holds Lingram's own
-preferences: sound cues, announcement verbosity, colour scheme, text size,
+preferences: sound cues, announcement verbosity, colour scheme, the 12- or
+24-hour clock, text size,
 which key sends, whether reading marks messages read, split view, voice
 playback speed, media volume, the microphone, speaker and call camera, the
 shortcut overrides, auto-download choices and the interface language. Server

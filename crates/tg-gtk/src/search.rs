@@ -14,12 +14,13 @@ use glib::clone;
 use gtk::prelude::*;
 use tg_core::localtime::now_unix;
 use tg_core::search::{build_rows, result_count, SearchRow};
-use tg_core::types::ChatId;
+use tg_core::types::{Chat, ChatId};
 use tg_core::Session;
 use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
+use crate::prefs::Prefs;
 
 /// The query is debounced before it goes to the network, which also keeps a
 /// screen reader from being flooded with intermediate result counts.
@@ -53,7 +54,7 @@ struct Inner {
     on_query_change: RefCell<Option<ActiveHandler>>,
 }
 
-pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
+pub fn build(session: &Arc<Session>, announcer: &Announcer, prefs: &Prefs) -> Search {
     let entry = gtk::SearchEntry::builder()
         .placeholder_text(t!("search-placeholder"))
         .css_classes(["sidebar-search"])
@@ -86,6 +87,23 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
         on_open: RefCell::new(None),
         on_query_change: RefCell::new(None),
     });
+
+    // Results left in the list say when each chat's last message came, so a
+    // change of clock redraws them. The listener goes with the list.
+    let listener = prefs.connect_changed_until({
+        let inner = Rc::downgrade(&inner);
+        let clock = crate::clock::DrawnClock::new();
+        move |_| {
+            if !clock.changed() {
+                return;
+            }
+            if let Some(inner) = inner.upgrade() {
+                redraw_results(&inner);
+            }
+        }
+    });
+    let listening = prefs.clone();
+    list.connect_destroy(move |_| listening.disconnect(listener));
 
     // Every handler on the entry and the list holds `inner` weakly: `Inner`
     // owns both widgets, so a strong reference from their own handlers would
@@ -291,15 +309,8 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                 ids.push(None);
             }
             SearchRow::Chat(chat) => {
-                let facts = crate::chat_list::peer_facts(&inner.session, chat);
-                // The same picture as the chat list's row, and the same
-                // single accessible name.
-                let content = crate::chat_list::row_content(chat, &facts, now);
-                let widget_row = gtk::ListBoxRow::builder().child(&content).build();
-                // One node per row, like every other list in the app.
-                widget_row.update_property(&[gtk::accessible::Property::Label(
-                    &tg_summary::chat_row_label(chat, &facts, now),
-                )]);
+                let widget_row = gtk::ListBoxRow::new();
+                fill_chat_row(inner, &widget_row, chat, now);
                 inner.list.append(&widget_row);
                 ids.push(Some(chat.id));
             }
@@ -314,6 +325,31 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
             None => {
                 inner.entry.grab_focus();
             }
+        }
+    }
+}
+
+/// Draws a chat's result: the same picture as the chat list's row, and the
+/// same single accessible name, one node like every other list in the app.
+fn fill_chat_row(inner: &Inner, row: &gtk::ListBoxRow, chat: &Chat, now: i64) {
+    let facts = crate::chat_list::peer_facts(&inner.session, chat);
+    row.set_child(Some(&crate::chat_list::row_content(chat, &facts, now)));
+    row.update_property(&[gtk::accessible::Property::Label(
+        &tg_summary::chat_row_label(chat, &facts, now),
+    )]);
+}
+
+/// Draws every result again in place, with nothing announced: the results
+/// are the same ones, only their times are written differently.
+fn redraw_results(inner: &Inner) {
+    let now = now_unix();
+    for (index, id) in inner.rows.borrow().iter().enumerate() {
+        let chat = id.and_then(|id| inner.session.store.chat(id));
+        let row = i32::try_from(index)
+            .ok()
+            .and_then(|index| inner.list.row_at_index(index));
+        if let (Some(chat), Some(row)) = (chat, row) {
+            fill_chat_row(inner, &row, &chat, now);
         }
     }
 }

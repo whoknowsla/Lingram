@@ -78,7 +78,7 @@ chats-message-failed-error = Not sent: { $error }, retry available
 chats-message-failed-no-retry = Not sent
 chats-message-failed-error-no-retry = Not sent: { $error }
 # When the user's own message was sent. $when chooses the case: today and
-# yesterday give the clock in $time ("14:05"), anything older gives the full
+# yesterday give the clock in $time ("14:05" or "2:05 PM"), anything older gives the full
 # date in $date ("12 March 2026"). A message whose time is not known has no
 # time phrase at all.
 chats-message-sent = { $when ->
@@ -101,8 +101,19 @@ chats-message-not-seen = Not seen
 # A date separator in a chat's history, and the chat list's time column.
 chats-day-today = Today
 chats-day-yesterday = Yesterday
-# When something happened today or yesterday; $time is a 24-hour clock
-# ("14:05"). Older moments are said as a full date (chats-date).
+# A time of day on the 12-hour clock, without and with seconds. $hour is 1 to
+# 12, $minute and $second always have two digits, and $period is "am" or "pm".
+# The 24-hour clock ("14:05") is the same in every language and has no message.
+chats-clock-twelve-hour = { $period ->
+    [am] { $hour }:{ $minute } AM
+   *[pm] { $hour }:{ $minute } PM
+}
+chats-clock-twelve-hour-seconds = { $period ->
+    [am] { $hour }:{ $minute }:{ $second } AM
+   *[pm] { $hour }:{ $minute }:{ $second } PM
+}
+# When something happened today or yesterday; $time is the clock, "14:05" or
+# "2:05 PM" as the user prefers. Older moments are said as a full date (chats-date).
 chats-time-today = at { $time }
 chats-time-yesterday = yesterday at { $time }
 # A full date: $day and $year are numbers, $month a name from chats-month-*.

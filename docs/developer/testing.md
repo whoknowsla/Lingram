@@ -366,7 +366,9 @@ In English it also asserts:
   key on a channel post, the playback and player keys;
 - the playback speed control is a combo box;
 - the language chooser is one combo box named **Language** whose
-  description says a change applies when Lingram restarts.
+  description says a change applies when Lingram restarts;
+- the clock chooser is one combo box named **Time format** showing
+  **Follow the system**.
 
 In Turkish it asserts that none of a list of names the real builders give in
 English survives, and that the language chooser is one combo box named

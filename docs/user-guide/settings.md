@@ -256,9 +256,16 @@ Logged-in devices, connected websites and proxies.
 
 ## Appearance
 
-Theme, message text size, and where conversations open.
+Theme, time format, message text size, and where conversations open.
 
 - **Theme**: **Follow the system**, **Light** or **Dark**.
+- **Time format**: the clock message times, last-seen times and every other
+  time of day are shown and read out in. A change applies at once.
+  - **Follow the system** (the default): the clock you chose in your
+    desktop's date and time settings, if you chose one there, and otherwise
+    the one usual for your system's region format.
+  - **12-hour, such as 2:05 PM**
+  - **24-hour, such as 14:05**
 - **Message text size**: a number that multiplies the size of the
   conversation's text, from 0.8 to 2. Use `Up` and `Down` to change it.
 - **Split view: conversations in their own window**: when on, opening a chat

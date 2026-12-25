@@ -318,9 +318,11 @@ settings-proxy-added = Proxy eklendi ve kullanımda
 ## Görünüm.
 
 settings-appearance-title = Görünüm
-settings-appearance-subtitle = Tema, mesaj yazı boyutu ve sohbetlerin nerede açılacağı
+settings-appearance-subtitle = Tema, saat biçimi, mesaj yazı boyutu ve sohbetlerin nerede açılacağı
 settings-appearance-theme = Tema
 settings-appearance-theme-subtitle = Açık, koyu ya da masaüstü ne kullanıyorsa o
+settings-appearance-time-format = Saat biçimi
+settings-appearance-time-format-subtitle = Mesaj saatlerinin ve diğer saatlerin yazılış biçimi
 settings-appearance-text-size = Mesaj yazı boyutu
 settings-appearance-text-size-subtitle = Sohbete uygulanan bir çarpan
 settings-appearance-split-view = Bölünmüş görünüm: sohbetler kendi pencerelerinde

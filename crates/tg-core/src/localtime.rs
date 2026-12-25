@@ -3,7 +3,9 @@
 //! The only place in the workspace that calls libc. `localtime_r` is the
 //! canonical answer to "what day/hour is this timestamp here" without taking
 //! a chrono dependency, and confining the `unsafe` code to this module keeps
-//! the history window and the whole summary layer in safe Rust.
+//! the history window and the whole summary layer in safe Rust. The locale's
+//! 12- or 24-hour clock ([`HourCycle::of_locale`]) is asked here for the
+//! same reason.
 //!
 //! Unix only, like the client: `localtime_r` is POSIX, and `tm_gmtoff` is
 //! the extension glibc, musl and the BSDs all carry. A target without them
@@ -66,6 +68,80 @@ pub fn local_time(unix: i64) -> Option<LocalTime> {
         minute: i64::from(in_range(tm.tm_min, 0..=59)?),
         utc_offset_secs: utc_offset as i64,
     })
+}
+
+/// Which clock a time of day is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HourCycle {
+    /// "2:05 PM".
+    Twelve,
+    /// "14:05".
+    TwentyFour,
+}
+
+impl HourCycle {
+    /// The clock the system uses. `desktop` is the one chosen in the
+    /// desktop's own settings, as GNOME stores it (`12h` or `24h`), and is
+    /// `None` when nothing was chosen there; `locale` is then the answer
+    /// ([`HourCycle::of_locale`]).
+    pub fn of_system(desktop: Option<&str>, locale: HourCycle) -> HourCycle {
+        match desktop {
+            Some("12h") => HourCycle::Twelve,
+            Some("24h") => HourCycle::TwentyFour,
+            _ => locale,
+        }
+    }
+
+    /// The clock of the user's locale (`LC_ALL`, `LC_TIME`, `LANG`): what
+    /// `date` and every program following the locale write times in. The
+    /// 24-hour clock when the locale is not installed, as the C library
+    /// itself falls back to.
+    pub fn of_locale() -> HourCycle {
+        // A locale object of its own rather than the process's: this does
+        // not depend on GTK having called `setlocale` yet, nor race one.
+        //
+        // SAFETY: the name is a NUL-terminated literal, "" meaning the
+        // environment's locale, and a null base asks for a new object.
+        let locale =
+            unsafe { libc::newlocale(libc::LC_TIME_MASK, c"".as_ptr(), std::ptr::null_mut()) };
+        if locale.is_null() {
+            return HourCycle::TwentyFour;
+        }
+        // SAFETY: `locale` is the valid object just made. The answer is a
+        // NUL-terminated string that belongs to it, read here before it is
+        // freed and not kept.
+        let cycle = unsafe {
+            let format = libc::nl_langinfo_l(libc::T_FMT, locale);
+            if format.is_null() {
+                HourCycle::TwentyFour
+            } else {
+                HourCycle::of_format(&std::ffi::CStr::from_ptr(format).to_string_lossy())
+            }
+        };
+        // SAFETY: made above, freed once, and nothing borrowed from it is
+        // left.
+        unsafe { libc::freelocale(locale) };
+        cycle
+    }
+
+    /// The clock a `strftime` time format writes: 12-hour when it asks for
+    /// a 12-hour hour (`%I`, `%l`) or for the locale's time with AM or PM
+    /// (`%r`), past any flag, width or modifier (`%-I`, `%OI`).
+    fn of_format(format: &str) -> HourCycle {
+        let mut chars = format.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                continue;
+            }
+            let conversion = chars.find(|c| {
+                !matches!(c, '-' | '_' | '^' | '#' | '+' | 'E' | 'O') && !c.is_ascii_digit()
+            });
+            if matches!(conversion, Some('I' | 'l' | 'r')) {
+                return HourCycle::Twelve;
+            }
+        }
+        HourCycle::TwentyFour
+    }
 }
 
 /// The local UTC offset at `unix`, falling back to UTC when the C library
@@ -157,6 +233,43 @@ mod tests {
         for hours in [-11, -5, 0, 5, 13, 14] {
             let midday = midday_with(day, |_| hours * HOUR);
             assert_eq!(midday + hours * HOUR, utc_noon, "UTC{hours:+}");
+        }
+    }
+
+    /// The formats are glibc's own `T_FMT` values: American, Indian,
+    /// Burmese (alternative digits), then British, Turkish, Persian.
+    #[test]
+    fn a_locales_time_format_says_which_clock_it_uses() {
+        for twelve in ["%r", "%I:%M:%S  %p", "%OI:%OM:%OS %p", "%-l:%M %P"] {
+            assert_eq!(HourCycle::of_format(twelve), HourCycle::Twelve, "{twelve}");
+        }
+        for twenty_four in [
+            "%T",
+            "%H:%M:%S",
+            "%OH:%OM:%OS",
+            "%k.%M",
+            "",
+            "%%I %H",
+            "I r l",
+        ] {
+            assert_eq!(
+                HourCycle::of_format(twenty_four),
+                HourCycle::TwentyFour,
+                "{twenty_four}"
+            );
+        }
+    }
+
+    /// A clock chosen on the desktop is the user's own answer; the locale is
+    /// only its region's habit.
+    #[test]
+    fn the_desktops_chosen_clock_wins_over_the_locales() {
+        use HourCycle::{Twelve, TwentyFour};
+        assert_eq!(HourCycle::of_system(Some("12h"), TwentyFour), Twelve);
+        assert_eq!(HourCycle::of_system(Some("24h"), Twelve), TwentyFour);
+        for unsaid in [None, Some(""), Some("something newer")] {
+            assert_eq!(HourCycle::of_system(unsaid, Twelve), Twelve);
+            assert_eq!(HourCycle::of_system(unsaid, TwentyFour), TwentyFour);
         }
     }
 
