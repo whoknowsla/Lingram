@@ -74,15 +74,23 @@ pub fn server_message_id(id: i64) -> i64 {
     }
 }
 
-/// Date and time to the second, in the local time zone, as
-/// `YYYY-MM-DD HH:MM:SS` — the same in every language.
+/// Date and time to the second, in the local time zone: `YYYY-MM-DD`, the
+/// same in every language, then the time on the clock in force.
 pub fn exact_time(unix: i64) -> String {
     match tg_core::localtime::local_time(unix) {
         Some(local) => {
             let seconds = (unix + local.utc_offset_secs).rem_euclid(60);
             format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                local.year, local.month, local.day, local.hour, local.minute, seconds
+                "{:04}-{:02}-{:02} {}",
+                local.year,
+                local.month,
+                local.day,
+                crate::clock::clock(
+                    crate::clock::hour_cycle(),
+                    local.hour,
+                    local.minute,
+                    Some(seconds)
+                )
             )
         }
         None => unix.to_string(),

@@ -4,10 +4,13 @@
 //!
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
+mod clock;
 mod contacts;
 mod details;
 mod premium;
 mod shortcuts;
+use clock::format_clock;
+pub use clock::{hour_cycle, set_hour_cycle};
 pub use contacts::*;
 pub use details::*;
 pub use premium::*;
@@ -2242,15 +2245,6 @@ fn short_weekday_name(weekday: i64) -> String {
         5 => t!("chats-weekday-short-saturday"),
         _ => t!("chats-weekday-short-sunday"),
     }
-}
-
-fn format_clock(unix: i64) -> String {
-    let (h, m) = local_hm(unix);
-    format!("{h:02}:{m:02}")
-}
-
-fn local_hm(unix: i64) -> (i64, i64) {
-    tg_core::localtime::local_time(unix).map_or((0, 0), |local| (local.hour, local.minute))
 }
 
 /// A month's full name, 1 being January; empty outside 1–12.

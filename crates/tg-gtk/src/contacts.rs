@@ -259,6 +259,7 @@ pub fn build(
     wire_list(&inner);
     wire_add(&inner);
     keep_description_current(&inner);
+    keep_clock_current(&inner);
     load(&inner);
 
     Contacts {
@@ -496,6 +497,24 @@ fn keep_description_current(inner: &Rc<Inner>) {
             list.update_property(&[gtk::accessible::Property::Description(
                 &tg_summary::contacts_list_description(&keymap_of.keymap()),
             )]);
+        }
+    });
+    let prefs = inner.prefs.clone();
+    inner
+        .list
+        .connect_destroy(move |_| prefs.disconnect(listener));
+}
+
+/// Last-seen times are rewritten when the clock they are said on changes.
+/// Showing the tab redraws them too, but the tab may be the one showing: on
+/// another account's surface, or while the desktop's own clock is changed.
+fn keep_clock_current(inner: &Rc<Inner>) {
+    let listener = crate::clock::on_change(&inner.prefs, {
+        let inner = Rc::downgrade(inner);
+        move || {
+            if let Some(inner) = inner.upgrade() {
+                refresh_rows(&inner);
+            }
         }
     });
     let prefs = inner.prefs.clone();

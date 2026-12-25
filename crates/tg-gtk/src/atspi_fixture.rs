@@ -349,6 +349,7 @@ fn build(app: &adw::Application) {
     shortcut_pages.set_size_request(320, -1);
     shortcut_pages.append(&crate::settings::categories_fixture());
     shortcut_pages.append(&crate::settings::language_fixture());
+    shortcut_pages.append(&crate::settings::time_format_fixture());
     shortcut_pages.append(&crate::contacts::accessibility_fixture());
     shortcut_pages.append(&crate::settings::privacy_fixture());
     for open in [None, Some(tg_core::shortcuts::Category::History)] {

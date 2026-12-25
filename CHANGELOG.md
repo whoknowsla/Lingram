@@ -12,6 +12,17 @@ its release notes on GitHub.
 
 ## Unreleased
 
+### Added
+
+- Settings > Appearance > **Time format** chooses the clock times are shown
+  and read out in: 12-hour ("2:05 PM"), 24-hour ("14:05"), or the system's.
+  A change applies at once.
+
+### Changed
+
+- Times follow your system's 12-hour or 24-hour clock. They were always
+  24-hour before.
+
 ## 1.0.0 - 2026-12-23
 
 First stable release of Lingram, a Telegram client for Linux built to be used

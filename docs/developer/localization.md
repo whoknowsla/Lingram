@@ -224,9 +224,13 @@ Rules for the wording:
   `tg_summary::format_size`.
 - **Dates** are assembled by catalog messages from parts (`chats-date` is
   `{ $day } { $month } { $year }`), with month names as messages of their own
-  (`chats-month-january` and so on). Clock times are 24-hour, formatted as
-  hours and minutes in `crates/tg-summary/src/lib.rs` and passed in as
-  `$time`.
+  (`chats-month-january` and so on).
+- **Clock times** are written by `crates/tg-summary/src/clock.rs` and passed
+  in as `$time`, on the 12-hour or the 24-hour clock as the user prefers
+  (invariant 189). The 24-hour clock is `14:05` in every language. The
+  12-hour clock is the message `chats-clock-twelve-hour`, because languages
+  place the half of the day differently: `2:05 PM`, `ÖS 2:05`. A sentence
+  holding `$time` must read well with both.
 
 ## Adding a language
 
@@ -317,7 +321,8 @@ Turkish catalogs.
   proper names: "Lingram'ı", "Telegram'a".
 - No plural after a number: "3 mesaj", "5 dakika".
 - Numbers: decimal comma ("1,5 MB"), percent sign first ("%{ $percent }").
-- Dates: day, month name, year ("15 Ekim 2026"); a 24-hour clock ("14:05").
+- Dates: day, month name, year ("15 Ekim 2026"). Times: "14:05", or on the
+  12-hour clock "ÖS 2:05", the half of the day first.
 - Key names: Ctrl, Alt, Shift, Enter, Tab, Esc, Page Up, Home, End and Delete
   stay as printed on the key; Space is "Boşluk"; the arrows are "Yukarı ok",
   "Aşağı ok", "Sol ok" and "Sağ ok". Where a key is spoken rather than shown,

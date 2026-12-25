@@ -990,6 +990,11 @@ pub(crate) fn language_fixture() -> gtk::Box {
     language::fixture()
 }
 
+/// The Time format choice as the accessibility fixture shows it.
+pub(crate) fn time_format_fixture() -> gtk::Box {
+    local::time_format_fixture()
+}
+
 /// Two rows of the Settings category list as the accessibility fixture shows
 /// them, built by the real row builder: each must be one node whose name is
 /// its sentence, with the icon tile and labels nowhere in the tree.

@@ -965,6 +965,7 @@ pub fn build(
         // `shutdown_view` as well, so a discarded view leaves no dead
         // listener behind.
         let weak = Rc::downgrade(&inner);
+        let clock = crate::clock::DrawnClock::new();
         let listener = prefs.connect_changed_until(move |settings| {
             let Some(inner) = weak.upgrade() else {
                 return;
@@ -976,6 +977,9 @@ pub fn build(
             // has to follow the preference too.
             describe_composer(&inner);
             describe_shortcuts(&inner);
+            if clock.changed() {
+                redraw_times(&inner);
+            }
         });
         inner.prefs_listener.set(Some(listener));
     }
@@ -3636,6 +3640,16 @@ fn focus_history(inner: &Inner) {
             focus::focus_list(&inner.list);
         }
     }
+}
+
+/// Writes the open conversation's times again after the clock changed: every
+/// message row, and the header's last-seen time and scheduled video chat.
+fn redraw_times(inner: &Rc<Inner>) {
+    let Some(chat) = inner.session.store.chat(inner.chat_id.get()) else {
+        return;
+    };
+    reconcile(inner, ScrollAnchor::Free);
+    sync_conversation_header(inner, &chat);
 }
 
 /// Rebuilds every row from scratch, preserving the focused row. Used when a

@@ -1051,7 +1051,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     connection_label.set_accessible_role(gtk::AccessibleRole::Status);
 
     // -- Search ------------------------------------------------------------
-    let search = Rc::new(search::build(session, &announcer));
+    let search = Rc::new(search::build(session, &announcer, prefs));
 
     // The results replace the chat list while a query is active, so the
     // sidebar never presents two lists of chats at once.

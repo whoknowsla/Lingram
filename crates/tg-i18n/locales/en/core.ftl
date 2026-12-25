@@ -319,6 +319,10 @@ core-verbosity-verbose = Verbose, also confirmations such as Copied
 core-color-scheme-system = Follow the system
 core-color-scheme-light = Light
 core-color-scheme-dark = Dark
+# Settings > Appearance > Time format. The examples show the same moment.
+core-time-format-system = Follow the system
+core-time-format-twelve-hour = 12-hour, such as 2:05 PM
+core-time-format-twenty-four-hour = 24-hour, such as 14:05
 
 ## Names for people and chats that have none.
 

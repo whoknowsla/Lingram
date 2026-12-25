@@ -219,6 +219,9 @@ core-verbosity-verbose = Ayrıntılı, Kopyalandı gibi onaylar da
 core-color-scheme-system = Sistem ayarına uy
 core-color-scheme-light = Açık
 core-color-scheme-dark = Koyu
+core-time-format-system = Sistem ayarına uy
+core-time-format-twelve-hour = 12 saat, örneğin ÖS 2:05
+core-time-format-twenty-four-hour = 24 saat, örneğin 14:05
 
 ## Adı olmayan kişi ve sohbetler.
 

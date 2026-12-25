@@ -283,8 +283,9 @@ BUILDER_NAMES = [
     "Message history shortcuts",
     "Settings categories",
     "Account. Your name, username, bio and phone number",
-    "Appearance. Theme, message text size, and where conversations open",
+    "Appearance. Theme, time format, message text size, and where conversations open",
     "Language",
+    "Time format",
     "Card number",
     "Security code",
     "Cardholder name",
@@ -380,7 +381,7 @@ def assert_tree(root) -> None:
         "Phone number. My contacts",
         "Last seen and online. Nobody",
         "Account. Your name, username, bio and phone number",
-        "Appearance. Theme, message text size, and where conversations open",
+        "Appearance. Theme, time format, message text size, and where conversations open",
     ]
     # The shortcut rows carry no decoration, but are single nodes too.
     row_names = decorated_rows + [
@@ -526,6 +527,18 @@ def assert_tree(root) -> None:
         raise AssertionError("the language chooser is not one combo box named Language")
     if "restarts" not in (language[0].get_description() or ""):
         raise AssertionError("the language chooser does not say a change applies on restart")
+
+    # Settings > Appearance > Time format: named by its label too, and until
+    # one is chosen it shows that the system's clock is followed.
+    time_format = [
+        node for node in by_name.get("Time format", []) if node.get_role_name() == "combo box"
+    ]
+    if len(time_format) != 1 or not any(
+        (shown.get_name() or "") == "Follow the system" for shown in walk(time_format[0])
+    ):
+        raise AssertionError(
+            "the clock chooser is not one combo box named Time format showing Follow the system"
+        )
 
     print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
 

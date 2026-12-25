@@ -20,6 +20,7 @@ mod chat_list;
 mod chat_profile;
 mod chat_search;
 mod chat_view;
+mod clock;
 mod contact_form;
 mod contacts;
 mod document_portal;
@@ -194,6 +195,7 @@ fn main() -> glib::ExitCode {
         // exists so listeners can touch widgets.
         let prefs = prefs::Prefs::load(prefs_dir.clone());
         *loaded_prefs.borrow_mut() = Some(prefs.clone());
+        clock::install(&prefs);
         accounts.start();
         app::build_window(app, &accounts, &prefs);
     });

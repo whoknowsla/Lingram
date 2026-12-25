@@ -290,7 +290,7 @@ content-last-seen-minutes = { $count ->
     [one] Last seen { $count } minute ago
    *[other] Last seen { $count } minutes ago
 }
-# { $time } is "at 14:05", "yesterday at 14:05" or a date.
+# { $time } is "at 14:05", "yesterday at 14:05" (or "2:05 PM") or a date.
 content-last-seen-at = Last seen { $time }
 content-last-seen-recently = Last seen recently
 content-last-seen-week = Last seen within a week
